@@ -136,7 +136,7 @@ let memoryConfig = {
   apk_download_url: '',
   title_bn: 'নতুন আপডেট এসেছে! (Update Available)',
   message_bn: 'নতুন ফিচার এবং বাগ ফিক্স পেতে এখনই আপডেট করে নিন।',
-  primary_relay_url: 'https://radiolink-c5fe.onrender.com/',
+  primary_relay_url: 'https://wakitoki-sarver-file.onrender.com/',
   backup_relay_urls: [],
   banned_hardware_ids: [],
   banned_reasons: {},
