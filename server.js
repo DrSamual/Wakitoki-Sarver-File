@@ -136,7 +136,7 @@ let memoryConfig = {
   apk_download_url: '',
   title_bn: 'নতুন আপডেট এসেছে! (Update Available)',
   message_bn: 'নতুন ফিচার এবং বাগ ফিক্স পেতে এখনই আপডেট করে নিন।',
-  primary_relay_url: 'https://wakitoki-sarver-file.onrender.com/',
+  primary_relay_url: 'https://radiolink-c5fe.onrender.com/',
   backup_relay_urls: [],
   banned_hardware_ids: [],
   banned_reasons: {},
@@ -155,8 +155,8 @@ let memoryConfig = {
   radio_stream_bitrate_kbps: 48,
   startio_ads: {
     enabled: true,
-    app_id: '211358130',
-    test_mode: false,
+    app_id: '200000000',
+    test_mode: true,
     skip_for_staff: true,
     banner_enabled: true,
     private_room_ad: true,
@@ -1128,8 +1128,8 @@ async function getMergedAppConfig() {
 function sanitizeStartIoAdsConfig(raw) {
   const def = {
     enabled: true,
-    app_id: '211358130',
-    test_mode: false,
+    app_id: '200000000',
+    test_mode: true,
     skip_for_staff: true,
     banner_enabled: true,
     private_room_ad: true,
@@ -2712,7 +2712,7 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
           hardware_id: hw,
           callsign: meta.callsign || hw,
           role: meta.role || 'user',
-          district: meta.district || ''
+          district: meta.district || 'অজানা এলাকা'
         });
       } else {
         bucket.anonCount += 1;
@@ -2721,10 +2721,14 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
     const rooms = Array.from(scopeMap.values())
       .map((b) => {
         const users = Array.from(b.usersByHw.values());
+        // Collect unique districts/areas represented in this room
+        const districtsSet = Array.from(new Set(users.map(u => u.district).filter(Boolean)));
+        const areaSummary = districtsSet.length > 0 ? districtsSet.join(', ') : 'সাধারণ এলাকা';
         return {
           channel_id: b.channel_id,
           room_code: b.room_code,
           is_private: b.is_private,
+          area_summary: areaSummary,
           user_count: users.length + b.anonCount,
           users
         };
