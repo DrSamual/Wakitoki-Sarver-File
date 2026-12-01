@@ -1128,7 +1128,7 @@ async function getMergedAppConfig() {
 function sanitizeStartIoAdsConfig(raw) {
   const def = {
     enabled: true,
-    app_id: '200000000',
+    app_id: '211358130',
     test_mode: true,
     skip_for_staff: true,
     banner_enabled: true,
