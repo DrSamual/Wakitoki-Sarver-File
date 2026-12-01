@@ -1,11 +1,14 @@
 const express = require('express');
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const { Pool } = require('pg');
 const url = require('url');
 
 const PORT = Number(process.env.PORT || 10000);
+const SERVER_VERSION = '2.7.5';
 const ADMIN_PIN = String(process.env.ADMIN_PIN || '7788').trim();
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const PLATFORM_HINT = String(
@@ -15,6 +18,17 @@ const PLATFORM_HINT = String(
     : 'vps'
 );
 const PIN_SALT = 'RL_GNGTEC_ROLE_V2#';
+
+function normalizeRoomCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12);
+}
+
+function roomChannelId(rawRoomCode) {
+  const code = normalizeRoomCode(rawRoomCode);
+  if (!code) return 1;
+  const digest = crypto.createHash('sha256').update(`RL-CH-MAP|${code}`).digest();
+  return (digest[0] % 16) + 1;
+}
 
 const TACTICAL_CALLSIGNS = [
   'Arif', 'Tanvir', 'Shakib', 'Mehedi', 'Naim', 'Rakib', 'Siam', 'Mahmud',
@@ -119,7 +133,7 @@ let nextMemoryRoleId = 1;
 const memoryServers = [
   {
     id: 1,
-    url: 'https://wakitoki-sarver.onrender.com',
+    url: 'https://radiolink-c5fe.onrender.com/',
     platform_type: 'render',
     label: 'Primary Relay',
     priority: 1,
@@ -128,15 +142,15 @@ const memoryServers = [
 ];
 
 let memoryConfig = {
-  min_version_code: 5,
-  latest_version_code: 10,
-  latest_version_name: '2.7.2',
-  force_update: true,
+  min_version_code: 1,
+  latest_version_code: 13,
+  latest_version_name: '2.7.5',
+  force_update: false,
   block_offline_after_notice: true,
   apk_download_url: '',
   title_bn: 'নতুন আপডেট এসেছে! (Update Available)',
   message_bn: 'নতুন ফিচার এবং বাগ ফিক্স পেতে এখনই আপডেট করে নিন।',
-  primary_relay_url: 'https://wakitoki-sarver.onrender.com',
+  primary_relay_url: 'https://radiolink-c5fe.onrender.com/',
   backup_relay_urls: [],
   banned_hardware_ids: [],
   banned_reasons: {},
@@ -146,7 +160,7 @@ let memoryConfig = {
   system_shutdown: false,
   shutdown_message_bn: 'জরুরি রক্ষণাবেক্ষণের জন্য রেডিওলিংক সার্ভিস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
   public_floor_mode: 'smart_fair',
-  public_floor_max_sec: 60,
+  public_floor_max_sec: 22,
   public_floor_silence_ms: 2800,
   emergency_notice: { active: false, message: '', severity: 'critical', updated_at: 0 },
   radio_default_ad_url: '',
@@ -157,7 +171,7 @@ let memoryConfig = {
     enabled: true,
     app_id: '211358130',
     test_mode: false,
-    skip_for_staff: false,
+    skip_for_staff: true,
     banner_enabled: true,
     private_room_ad: true,
     global_room_ad: true,
@@ -1130,7 +1144,7 @@ function sanitizeStartIoAdsConfig(raw) {
     enabled: true,
     app_id: '211358130',
     test_mode: false,
-    skip_for_staff: false,
+    skip_for_staff: true,
     banner_enabled: true,
     private_room_ad: true,
     global_room_ad: true,
@@ -1151,10 +1165,11 @@ function sanitizeStartIoAdsConfig(raw) {
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
   };
   const asBool = (val, fallback) => (typeof val === 'boolean' ? val : fallback);
-  const rawAppId = String(raw.app_id ?? def.app_id).trim().replace(/[^0-9A-Za-z_-]/g, '').slice(0, 32);
+  const cleanedId = String(raw.app_id ?? def.app_id).trim().replace(/[^0-9A-Za-z_-]/g, '').slice(0, 32);
+  const rawAppId = !cleanedId || cleanedId === '200000000' ? def.app_id : cleanedId;
   return {
     enabled: asBool(raw.enabled, def.enabled),
-    app_id: rawAppId || def.app_id,
+    app_id: rawAppId,
     test_mode: asBool(raw.test_mode, def.test_mode),
     skip_for_staff: asBool(raw.skip_for_staff, def.skip_for_staff),
     banner_enabled: asBool(raw.banner_enabled, def.banner_enabled),
@@ -1355,8 +1370,11 @@ app.get('/', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'RadioLink Universal Relay',
+    server_version: SERVER_VERSION,
     platform: PLATFORM_HINT,
     neon_db: Boolean(pool),
+    has_app_ads: fs.existsSync(path.join(__dirname, 'app-ads.txt')),
+    uptime_sec: Math.round(process.uptime()),
     connected_clients: clients.size
   });
 });
@@ -1375,9 +1393,12 @@ app.get('/health', async (_req, res) => {
   res.json({
     ok: true,
     service: 'RadioLink Universal Relay',
+    server_version: SERVER_VERSION,
     platform: PLATFORM_HINT,
     neon_db: Boolean(pool),
     db_ok: dbOk,
+    has_app_ads: fs.existsSync(path.join(__dirname, 'app-ads.txt')),
+    uptime_sec: Math.round(process.uptime()),
     online_sockets: clients.size,
     latency_ms: Date.now() - t0
   });
@@ -1391,6 +1412,18 @@ app.get('/app-config.json', async (_req, res) => {
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+app.get('/app-ads.txt', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  const adsTxtPath = path.join(__dirname, 'app-ads.txt');
+  try {
+    if (fs.existsSync(adsTxtPath)) {
+      return res.send(fs.readFileSync(adsTxtPath, 'utf8'));
+    }
+  } catch (_) {}
+  return res.send('start.io, 124387416, DIRECT\n');
 });
 
 app.post('/api/presence', async (req, res) => {
@@ -2692,15 +2725,22 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
     const scopeMap = new Map();
     for (const [client, meta] of clients.entries()) {
       if (meta.isAdmin || meta.isStealthMonitor || client.readyState !== 1) continue;
-      const ch = Number(meta.channel || 1);
-      const roomCode = String(meta.roomCode || '').trim().toUpperCase();
+      const roomCode = normalizeRoomCode(meta.roomCode);
       const isPrivate = Boolean(roomCode || meta.isPrivate);
-      const scopeKey = `${ch}:${roomCode}`;
+      const rawCh = Number(meta.channel || 1);
+      const ch = isPrivate && roomCode
+        ? (rawCh >= 1 && rawCh <= 16 ? rawCh : roomChannelId(roomCode))
+        : (rawCh >= 1 ? rawCh : 1);
+      const roomType = isPrivate ? 'private' : (ch >= 10001 ? 'area_postal' : 'global_public');
+      const postalCode = (!isPrivate && ch >= 10001) ? String(ch - 10000).padStart(4, '0') : '';
+      const scopeKey = isPrivate ? `PRIV:${roomCode || ch}` : `PUB:${ch}`;
       if (!scopeMap.has(scopeKey)) {
         scopeMap.set(scopeKey, {
           channel_id: ch,
           room_code: roomCode,
           is_private: isPrivate,
+          room_type: roomType,
+          postal_code: postalCode,
           usersByHw: new Map(),
           anonCount: 0
         });
@@ -2721,20 +2761,24 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
     const rooms = Array.from(scopeMap.values())
       .map((b) => {
         const users = Array.from(b.usersByHw.values());
-        // Collect unique districts/areas represented in this room
         const districtsSet = Array.from(new Set(users.map(u => u.district).filter(Boolean)));
-        const areaSummary = districtsSet.length > 0 ? districtsSet.join(', ') : 'সাধারণ এলাকা';
+        const areaSummary = b.postal_code
+          ? `পোস্টাল ${b.postal_code}${districtsSet.length > 0 ? ` (${districtsSet.join(', ')})` : ''}`
+          : (districtsSet.length > 0 ? districtsSet.join(', ') : (b.room_type === 'global_public' ? 'গ্লোবাল পাবলিক' : 'সাধারণ এলাকা'));
         return {
           channel_id: b.channel_id,
           room_code: b.room_code,
           is_private: b.is_private,
+          room_type: b.room_type,
+          postal_code: b.postal_code,
           area_summary: areaSummary,
           user_count: users.length + b.anonCount,
           users
         };
       })
       .sort((a, b) => {
-        if (a.is_private !== b.is_private) return a.is_private ? -1 : 1;
+        const rank = (r) => (r.room_type === 'global_public' ? 0 : r.room_type === 'area_postal' ? 1 : 2);
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
         return b.user_count - a.user_count || a.channel_id - b.channel_id;
       });
     res.json({ ok: true, rooms, total_rooms: rooms.length });
@@ -3397,12 +3441,14 @@ function notifyUserRoleChange(hwId, role, customCallsign = '') {
 }
 
 function getChannelLiveRoster(channelId, roomCode = '') {
-  const cleanRoom = String(roomCode || '').trim().toUpperCase();
+  const cleanRoom = normalizeRoomCode(roomCode);
   const byKey = new Map();
   let anonSeq = 0;
   for (const [client, meta] of clients.entries()) {
-    if (!meta.isAdmin && !meta.isStealthMonitor && meta.channel === channelId && client.readyState === 1) {
-      const sameScope = cleanRoom ? meta.roomCode === cleanRoom : !meta.roomCode;
+    if (!meta.isAdmin && !meta.isStealthMonitor && client.readyState === 1) {
+      const sameScope = cleanRoom
+        ? normalizeRoomCode(meta.roomCode) === cleanRoom
+        : (!meta.roomCode && meta.channel === channelId);
       if (!sameScope) continue;
       const hw = meta.hardwareId ? String(meta.hardwareId).trim() : '';
       if (hw && cachedBannedHardwareIds.has(hw)) continue;
@@ -3427,7 +3473,7 @@ const lastEmittedScopePeerCount = new Map();
 
 function flushChannelPeerCount(scopeKey, channelId, roomCode = '') {
   channelPeerBroadcastTimers.delete(scopeKey);
-  const cleanRoom = String(roomCode || '').trim().toUpperCase();
+  const cleanRoom = normalizeRoomCode(roomCode);
   const roster = getChannelLiveRoster(channelId, cleanRoom);
   lastEmittedScopePeerCount.set(scopeKey, roster.count);
   const msg = JSON.stringify({
@@ -3443,7 +3489,9 @@ function flushChannelPeerCount(scopeKey, channelId, roomCode = '') {
     peers: roster.peers
   });
   for (const [client, meta] of clients.entries()) {
-    const sameScope = meta.channel === channelId && (cleanRoom ? meta.roomCode === cleanRoom : !meta.roomCode);
+    const sameScope = cleanRoom
+      ? normalizeRoomCode(meta.roomCode) === cleanRoom
+      : (!meta.roomCode && meta.channel === channelId);
     if (sameScope && client.readyState === 1) {
       try {
         if (meta.lastPeersMsg !== msg) {
@@ -3971,8 +4019,11 @@ wss.on('connection', async (ws, req) => {
           if (meta.hardwareId && !meta.isStealthMonitor) {
             releasePublicFloorIfHeldBy(oldCh, meta.hardwareId, 'channel_switch');
           }
-          const nextCh = msg.channel !== undefined ? (Number(msg.channel) || 0) : 1;
-          const nextRoom = String(msg.room_code || '').trim().toUpperCase().slice(0, 24);
+          const nextRoom = normalizeRoomCode(msg.room_code);
+          const rawNextCh = msg.channel !== undefined ? (Number(msg.channel) || 0) : 1;
+          const nextCh = nextRoom
+            ? ((rawNextCh >= 1 && rawNextCh <= 16) ? rawNextCh : roomChannelId(nextRoom))
+            : (rawNextCh >= 1 ? rawNextCh : 1);
           meta.channel = nextCh;
           meta.roomCode = nextRoom;
           meta.isPrivate = Boolean(nextRoom || msg.is_private);
@@ -4021,9 +4072,12 @@ wss.on('connection', async (ws, req) => {
           const prevCh = meta.channel;
           const prevRoom = meta.roomCode;
           const prevDistrict = meta.district;
-          const nextCh = msg.channel !== undefined ? Number(msg.channel || 0) : meta.channel;
-          const nextRoom = String(msg.room_code || '').trim().toUpperCase().slice(0, 24);
+          const nextRoom = normalizeRoomCode(msg.room_code);
           const nextPriv = Boolean(msg.is_private || nextRoom);
+          const rawPresCh = msg.channel !== undefined ? Number(msg.channel || 0) : meta.channel;
+          const nextCh = nextRoom
+            ? ((rawPresCh >= 1 && rawPresCh <= 16) ? rawPresCh : roomChannelId(nextRoom))
+            : (rawPresCh >= 1 ? rawPresCh : (meta.channel || 1));
           meta.hardwareId = msg.hardware_id ? String(msg.hardware_id) : meta.hardwareId;
           meta.district = msg.district ? String(msg.district) : meta.district;
           if (meta.hardwareId && (prevCh !== nextCh || prevRoom !== nextRoom)) {
@@ -4344,17 +4398,18 @@ wss.on('connection', async (ws, req) => {
       : data;
 
     for (const [peer, peerMeta] of clients.entries()) {
-      if (peer !== ws && peer.readyState === 1 && peerMeta.channel === meta.channel) {
+      if (peer === ws || peer.readyState !== 1) continue;
+      // Scope relay strictly to matching roomCode for private rooms, or exact channelId for public/area rooms
+      const sameScope = meta.roomCode
+        ? (peerMeta.roomCode === meta.roomCode)
+        : (!peerMeta.roomCode && peerMeta.channel === meta.channel);
+      if (sameScope) {
         if (isAudioFrame && peer.bufferedAmount > 65536) {
           continue; // Skip slow/stalled sockets so audio queue never bloats Render bandwidth
         }
-        // Scope relay strictly to matching roomCode so private & public traffic never leak across scopes
-        const sameScope = meta.roomCode ? peerMeta.roomCode === meta.roomCode : !peerMeta.roomCode;
-        if (sameScope) {
-          try {
-            peer.send(relayBuf, { binary: true });
-          } catch (_) {}
-        }
+        try {
+          peer.send(relayBuf, { binary: true });
+        } catch (_) {}
       }
     }
   });
