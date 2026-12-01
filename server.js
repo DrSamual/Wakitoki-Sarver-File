@@ -119,7 +119,7 @@ let nextMemoryRoleId = 1;
 const memoryServers = [
   {
     id: 1,
-    url: 'https://radiolink-c5fe.onrender.com/',
+    url: 'https://wakitoki-sarver.onrender.com',
     platform_type: 'render',
     label: 'Primary Relay',
     priority: 1,
@@ -128,15 +128,15 @@ const memoryServers = [
 ];
 
 let memoryConfig = {
-  min_version_code: 1,
+  min_version_code: 5,
   latest_version_code: 10,
   latest_version_name: '2.7.2',
-  force_update: false,
+  force_update: true,
   block_offline_after_notice: true,
   apk_download_url: '',
   title_bn: 'নতুন আপডেট এসেছে! (Update Available)',
   message_bn: 'নতুন ফিচার এবং বাগ ফিক্স পেতে এখনই আপডেট করে নিন।',
-  primary_relay_url: 'https://radiolink-c5fe.onrender.com/',
+  primary_relay_url: 'https://wakitoki-sarver.onrender.com',
   backup_relay_urls: [],
   banned_hardware_ids: [],
   banned_reasons: {},
@@ -146,7 +146,7 @@ let memoryConfig = {
   system_shutdown: false,
   shutdown_message_bn: 'জরুরি রক্ষণাবেক্ষণের জন্য রেডিওলিংক সার্ভিস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
   public_floor_mode: 'smart_fair',
-  public_floor_max_sec: 22,
+  public_floor_max_sec: 60,
   public_floor_silence_ms: 2800,
   emergency_notice: { active: false, message: '', severity: 'critical', updated_at: 0 },
   radio_default_ad_url: '',
@@ -155,9 +155,9 @@ let memoryConfig = {
   radio_stream_bitrate_kbps: 48,
   startio_ads: {
     enabled: true,
-    app_id: '200000000',
-    test_mode: true,
-    skip_for_staff: true,
+    app_id: '211358130',
+    test_mode: false,
+    skip_for_staff: false,
     banner_enabled: true,
     private_room_ad: true,
     global_room_ad: true,
