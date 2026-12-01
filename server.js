@@ -129,8 +129,8 @@ const memoryServers = [
 
 let memoryConfig = {
   min_version_code: 1,
-  latest_version_code: 8,
-  latest_version_name: '2.7.0',
+  latest_version_code: 10,
+  latest_version_name: '2.7.2',
   force_update: false,
   block_offline_after_notice: true,
   apk_download_url: '',
@@ -139,6 +139,7 @@ let memoryConfig = {
   primary_relay_url: 'https://radiolink-c5fe.onrender.com/',
   backup_relay_urls: [],
   banned_hardware_ids: [],
+  banned_reasons: {},
   role_overrides: {},
   callsign_overrides: {},
   neon_db_connected: Boolean(pool),
@@ -151,7 +152,26 @@ let memoryConfig = {
   radio_default_ad_url: '',
   radio_default_ad_text: 'আপনি শুনছেন রেডিওলিংক। বর্তমান অনুষ্ঠান শেষ হয়েছে, পরবর্তী শো শুরু না হওয়া পর্যন্ত সাথেই থাকুন!',
   radio_bandwidth_saver: true,
-  radio_stream_bitrate_kbps: 48
+  radio_stream_bitrate_kbps: 48,
+  startio_ads: {
+    enabled: true,
+    app_id: '200000000',
+    test_mode: true,
+    skip_for_staff: true,
+    banner_enabled: true,
+    private_room_ad: true,
+    global_room_ad: true,
+    callsign_reward_step: 2,
+    fm_switch_every_n: 3,
+    screen_change_every_n: 3,
+    screen_change_cooldown_sec: 45,
+    ring_spam_taps: 3,
+    ring_spam_window_sec: 25,
+    ptt_spam_taps: 5,
+    ptt_spam_window_sec: 15,
+    smart_action_every_n: 4,
+    interstitial_cooldown_sec: 45
+  }
 };
 
 let memoryMasterPinHash = '';
@@ -164,7 +184,9 @@ let memoryRadioListenerStats = {
 };
 
 let cachedBannedHardwareIds = new Set();
-function refreshCachedBannedHardwareIds(list) {
+let cachedBanReasons = new Map();
+
+function refreshCachedBannedHardwareIds(list, reasonsObj = null) {
   const next = new Set();
   if (Array.isArray(list)) {
     for (const item of list) {
@@ -173,6 +195,69 @@ function refreshCachedBannedHardwareIds(list) {
     }
   }
   cachedBannedHardwareIds = next;
+  if (reasonsObj && typeof reasonsObj === 'object') {
+    const nextReasons = new Map();
+    for (const [k, v] of Object.entries(reasonsObj)) {
+      const hw = String(k || '').trim();
+      const rs = String(v || '').trim();
+      if (hw && rs) nextReasons.set(hw, rs);
+    }
+    cachedBanReasons = nextReasons;
+  }
+}
+
+async function getBanInfoForHardwareId(hwId) {
+  const hw = String(hwId || '').trim();
+  if (!hw) return { isBanned: false, reason: '' };
+  let isBanned = cachedBannedHardwareIds.has(hw);
+  let reason = cachedBanReasons.get(hw) || '';
+  if (pool) {
+    try {
+      const q = await pool.query(
+        `SELECT is_banned, COALESCE(ban_reason, '') AS ban_reason FROM radiolink_users WHERE hardware_id = $1 LIMIT 1`,
+        [hw]
+      );
+      if (q.rows.length > 0) {
+        if (q.rows[0].is_banned) isBanned = true;
+        if (q.rows[0].ban_reason) reason = String(q.rows[0].ban_reason).trim();
+      }
+    } catch (_) {}
+  } else if (memoryUsers.has(hw)) {
+    const u = memoryUsers.get(hw);
+    if (u && u.is_banned) isBanned = true;
+    if (u && u.ban_reason) reason = String(u.ban_reason).trim();
+  }
+  if (isBanned && reason) {
+    cachedBannedHardwareIds.add(hw);
+    cachedBanReasons.set(hw, reason);
+  }
+  return { isBanned, reason };
+}
+
+function notifyDeviceBanned(hwId, reason = '') {
+  const hw = String(hwId || '').trim();
+  if (!hw) return;
+  const cleanReason = String(reason || '').trim() || 'নীতিমালা লঙ্ঘনের কারণে অ্যাডমিন থেকে আপনার ডিভাইসটি পার্মানেন্ট ব্যান করা হয়েছে।';
+  cachedBannedHardwareIds.add(hw);
+  cachedBanReasons.set(hw, cleanReason);
+  const payload = JSON.stringify({
+    type: 'device_banned',
+    hardware_id: hw,
+    reason: cleanReason
+  });
+  const affectedScopes = new Map();
+  for (const [client, meta] of clients.entries()) {
+    if (meta.hardwareId === hw) {
+      affectedScopes.set(`${meta.channel}:${meta.roomCode || ''}`, [meta.channel, meta.roomCode || '']);
+      releasePublicFloorIfHeldBy(meta.channel, hw, 'device_banned');
+      if (client.readyState === 1) {
+        try { client.send(payload); } catch (_) {}
+      }
+    }
+  }
+  for (const [ch, room] of affectedScopes.values()) {
+    broadcastChannelPeerCount(ch, room);
+  }
 }
 
 let memoryFmStations = [
@@ -228,6 +313,7 @@ async function initDatabase() {
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS muted_until_ms BIGINT NOT NULL DEFAULT 0;
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS last_callsign_change_at TIMESTAMPTZ;
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS ban_reason TEXT NOT NULL DEFAULT '';
+    ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS room_code TEXT NOT NULL DEFAULT '';
 
     CREATE TABLE IF NOT EXISTS radiolink_activity_logs (
       id BIGSERIAL PRIMARY KEY,
@@ -732,29 +818,31 @@ async function getActiveServerPoolUrls() {
     .filter(Boolean);
 }
 
-async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }) {
+async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, roomCode = '' }) {
   const hw = String(hardwareId || '').trim();
   if (!hw || hw === '0') return { role: 'user', callsign: 'Arif-101' };
 
   const verifiedRole = await getRoleForHardwareId(hw);
   const dist = String(district || 'US').trim() || 'US';
   const ch = Number.isFinite(Number(channelId)) ? Number(channelId) : 1;
-  const priv = Boolean(isPrivate);
+  const cleanRoom = String(roomCode || '').trim().toUpperCase().slice(0, 24);
+  const priv = Boolean(isPrivate || cleanRoom);
 
   if (verifiedRole === 'admin' || verifiedRole === 'moderator') {
     const staffCallsign = verifiedRole === 'admin' ? 'Admin' : 'Moderator';
     if (pool) {
       await pool.query(
-        `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, first_seen_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+        `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
          ON CONFLICT (hardware_id) DO UPDATE SET
            callsign = EXCLUDED.callsign,
            district = EXCLUDED.district,
            role = EXCLUDED.role,
            channel_id = EXCLUDED.channel_id,
            is_private = EXCLUDED.is_private,
+           room_code = EXCLUDED.room_code,
            last_seen_at = NOW()`,
-        [hw, staffCallsign, dist, verifiedRole, ch, priv]
+        [hw, staffCallsign, dist, verifiedRole, ch, priv, cleanRoom]
       );
     } else {
       const prev = memoryUsers.get(hw);
@@ -765,6 +853,7 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }
         role: verifiedRole,
         channel_id: ch,
         is_private: priv,
+        room_code: cleanRoom,
         report_count: prev ? prev.report_count : 0,
         is_banned: prev ? prev.is_banned : false,
         muted_until_ms: prev ? (prev.muted_until_ms || 0) : 0,
@@ -781,8 +870,8 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }
     for (let retry = 0; retry < 40; retry++) {
       try {
         await pool.query(
-          `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, first_seen_at, last_seen_at)
-           VALUES ($1, $2, $3, 'user', $4, $5, NOW(), NOW())
+          `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, first_seen_at, last_seen_at)
+           VALUES ($1, $2, $3, 'user', $4, $5, $6, NOW(), NOW())
            ON CONFLICT (hardware_id) DO UPDATE SET
              callsign = CASE
                WHEN radiolink_users.role = 'user'
@@ -796,12 +885,18 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }
              role = 'user',
              channel_id = EXCLUDED.channel_id,
              is_private = EXCLUDED.is_private,
+             room_code = EXCLUDED.room_code,
              last_seen_at = NOW()`,
-          [hw, resolvedCallsign, dist, ch, priv]
+          [hw, resolvedCallsign, dist, ch, priv, cleanRoom]
         );
-        const checkRow = await pool.query('SELECT callsign FROM radiolink_users WHERE hardware_id = $1 LIMIT 1', [hw]);
+        const checkRow = await pool.query(
+          `SELECT callsign, is_banned, COALESCE(ban_reason, '') AS ban_reason FROM radiolink_users WHERE hardware_id = $1 LIMIT 1`,
+          [hw]
+        );
         const finalCs = checkRow.rows[0]?.callsign || resolvedCallsign;
-        return { role: 'user', callsign: finalCs };
+        const rowBanned = Boolean(checkRow.rows[0]?.is_banned) || cachedBannedHardwareIds.has(hw);
+        const rowReason = String(checkRow.rows[0]?.ban_reason || cachedBanReasons.get(hw) || '').trim();
+        return { role: 'user', callsign: finalCs, isBanned: rowBanned, banReason: rowReason };
       } catch (err) {
         if (err && err.code === '23505') {
           resolvedCallsign = computeTacticalCallsign(hw, retry + 1 + Math.floor(Math.random() * 50));
@@ -810,11 +905,18 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }
         throw err;
       }
     }
-    return { role: 'user', callsign: resolvedCallsign };
+    return {
+      role: 'user',
+      callsign: resolvedCallsign,
+      isBanned: cachedBannedHardwareIds.has(hw),
+      banReason: cachedBanReasons.get(hw) || ''
+    };
   }
 
   const memCs = await allocateUniqueTacticalCallsign(hw);
   const prev = memoryUsers.get(hw);
+  const isBanned = Boolean(prev?.is_banned) || cachedBannedHardwareIds.has(hw);
+  const banReason = String(prev?.ban_reason || cachedBanReasons.get(hw) || '').trim();
   memoryUsers.set(hw, {
     hardware_id: hw,
     callsign: memCs,
@@ -822,12 +924,14 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate }
     role: 'user',
     channel_id: ch,
     is_private: priv,
+    room_code: cleanRoom,
     report_count: prev ? prev.report_count : 0,
-    is_banned: prev ? prev.is_banned : false,
+    is_banned: isBanned,
+    ban_reason: banReason,
     first_seen_ms: prev ? prev.first_seen_ms : Date.now(),
     last_seen_ms: Date.now()
   });
-  return { role: 'user', callsign: memCs };
+  return { role: 'user', callsign: memCs, isBanned, banReason };
 }
 
 async function recordUserReport({
@@ -982,16 +1086,29 @@ async function recordUserReport({
 
 async function getMergedAppConfig() {
   let cfg = { ...memoryConfig };
+  const reasonsMap = { ...(cfg.banned_reasons || {}) };
   if (pool) {
     const cfgRes = await pool.query('SELECT config_json FROM radiolink_config WHERE id = 1');
     if (cfgRes.rows.length > 0 && cfgRes.rows[0].config_json) {
       cfg = { ...cfg, ...cfgRes.rows[0].config_json };
     }
-    const banRes = await pool.query('SELECT hardware_id FROM radiolink_users WHERE is_banned = TRUE');
+    const banRes = await pool.query(`SELECT hardware_id, COALESCE(ban_reason, '') AS ban_reason FROM radiolink_users WHERE is_banned = TRUE`);
     const dbBanned = banRes.rows.map((r) => String(r.hardware_id));
+    for (const r of banRes.rows) {
+      const hw = String(r.hardware_id || '').trim();
+      const rs = String(r.ban_reason || '').trim();
+      if (hw && rs) reasonsMap[hw] = rs;
+    }
     const existing = Array.isArray(cfg.banned_hardware_ids) ? cfg.banned_hardware_ids.map(String) : [];
     cfg.banned_hardware_ids = Array.from(new Set([...existing, ...dbBanned]));
+  } else {
+    for (const u of memoryUsers.values()) {
+      if (u && u.is_banned && u.hardware_id && u.ban_reason) {
+        reasonsMap[String(u.hardware_id)] = String(u.ban_reason);
+      }
+    }
   }
+  cfg.banned_reasons = reasonsMap;
   const servers = await getActiveServerPoolUrls();
   if (servers.length > 0) {
     cfg.primary_relay_url = servers[0];
@@ -1003,8 +1120,57 @@ async function getMergedAppConfig() {
   if (!cfg.emergency_notice) {
     cfg.emergency_notice = { active: false, message: '', severity: 'critical' };
   }
-  refreshCachedBannedHardwareIds(cfg.banned_hardware_ids);
+  cfg.startio_ads = sanitizeStartIoAdsConfig(cfg.startio_ads);
+  refreshCachedBannedHardwareIds(cfg.banned_hardware_ids, reasonsMap);
   return cfg;
+}
+
+function sanitizeStartIoAdsConfig(raw) {
+  const def = {
+    enabled: true,
+    app_id: '200000000',
+    test_mode: true,
+    skip_for_staff: true,
+    banner_enabled: true,
+    private_room_ad: true,
+    global_room_ad: true,
+    callsign_reward_step: 2,
+    fm_switch_every_n: 3,
+    screen_change_every_n: 3,
+    screen_change_cooldown_sec: 45,
+    ring_spam_taps: 3,
+    ring_spam_window_sec: 25,
+    ptt_spam_taps: 5,
+    ptt_spam_window_sec: 15,
+    smart_action_every_n: 4,
+    interstitial_cooldown_sec: 45
+  };
+  if (!raw || typeof raw !== 'object') return { ...def };
+  const clamp = (val, min, max, fallback) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+  };
+  const asBool = (val, fallback) => (typeof val === 'boolean' ? val : fallback);
+  const rawAppId = String(raw.app_id ?? def.app_id).trim().replace(/[^0-9A-Za-z_-]/g, '').slice(0, 32);
+  return {
+    enabled: asBool(raw.enabled, def.enabled),
+    app_id: rawAppId || def.app_id,
+    test_mode: asBool(raw.test_mode, def.test_mode),
+    skip_for_staff: asBool(raw.skip_for_staff, def.skip_for_staff),
+    banner_enabled: asBool(raw.banner_enabled, def.banner_enabled),
+    private_room_ad: asBool(raw.private_room_ad, def.private_room_ad),
+    global_room_ad: asBool(raw.global_room_ad, def.global_room_ad),
+    callsign_reward_step: clamp(raw.callsign_reward_step, 1, 10, def.callsign_reward_step),
+    fm_switch_every_n: clamp(raw.fm_switch_every_n, 0, 30, def.fm_switch_every_n),
+    screen_change_every_n: clamp(raw.screen_change_every_n, 0, 30, def.screen_change_every_n),
+    screen_change_cooldown_sec: clamp(raw.screen_change_cooldown_sec, 5, 600, def.screen_change_cooldown_sec),
+    ring_spam_taps: clamp(raw.ring_spam_taps, 0, 20, def.ring_spam_taps),
+    ring_spam_window_sec: clamp(raw.ring_spam_window_sec, 5, 180, def.ring_spam_window_sec),
+    ptt_spam_taps: clamp(raw.ptt_spam_taps, 0, 30, def.ptt_spam_taps),
+    ptt_spam_window_sec: clamp(raw.ptt_spam_window_sec, 5, 180, def.ptt_spam_window_sec),
+    smart_action_every_n: clamp(raw.smart_action_every_n, 0, 30, def.smart_action_every_n),
+    interstitial_cooldown_sec: clamp(raw.interstitial_cooldown_sec, 5, 600, def.interstitial_cooldown_sec)
+  };
 }
 
 async function syncServersListToDb(urls) {
@@ -1042,6 +1208,14 @@ async function syncServersListToDb(urls) {
 
 async function saveConfigAndBroadcast(newConfig) {
   const merged = { ...memoryConfig, ...newConfig };
+  if (newConfig && newConfig.startio_ads && typeof newConfig.startio_ads === 'object') {
+    merged.startio_ads = sanitizeStartIoAdsConfig({
+      ...(memoryConfig.startio_ads || {}),
+      ...newConfig.startio_ads
+    });
+  } else {
+    merged.startio_ads = sanitizeStartIoAdsConfig(merged.startio_ads);
+  }
   const bannedList = Array.isArray(merged.banned_hardware_ids)
     ? merged.banned_hardware_ids.map((x) => String(x).trim()).filter(Boolean)
     : [];
@@ -1226,12 +1400,15 @@ app.post('/api/presence', async (req, res) => {
       callsign: req.body?.callsign,
       district: req.body?.district,
       channelId: req.body?.channel,
-      isPrivate: req.body?.is_private
+      isPrivate: req.body?.is_private,
+      roomCode: req.body?.room_code
     });
     res.json({
       ok: true,
       role: info.role,
       callsign: info.callsign,
+      is_banned: Boolean(info.isBanned),
+      ban_reason: info.banReason || '',
       neon_db: Boolean(pool),
       db_ok: Boolean(pool)
     });
@@ -2372,9 +2549,11 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
     const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0;
     const q = String(req.query?.q || '').trim().toLowerCase();
 
-    const onlineHwIds = new Set();
+    const onlineMetaByHw = new Map();
     for (const meta of clients.values()) {
-      if (meta.hardwareId) onlineHwIds.add(String(meta.hardwareId));
+      if (!meta.isAdmin && !meta.isStealthMonitor && meta.hardwareId) {
+        onlineMetaByHw.set(String(meta.hardwareId), meta);
+      }
     }
     const roleMap = await getActiveRoleOverridesMap();
     const nowMs = Date.now();
@@ -2388,6 +2567,7 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
              WHERE LOWER(COALESCE(callsign, '')) LIKE $1
                 OR LOWER(hardware_id) LIKE $1
                 OR LOWER(COALESCE(district, '')) LIKE $1
+                OR LOWER(COALESCE(room_code, '')) LIKE $1
                 OR LOWER(COALESCE(ban_reason, '')) LIKE $1`,
             [likeParam]
           )
@@ -2395,7 +2575,7 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
       const totalCount = Number(countRes.rows?.[0]?.total || 0);
 
       const querySql = hasSearch
-        ? `SELECT hardware_id, callsign, district, role, channel_id, is_private,
+        ? `SELECT hardware_id, callsign, district, role, channel_id, is_private, COALESCE(room_code, '') AS room_code,
                   report_count, is_banned, COALESCE(ban_reason, '') AS ban_reason,
                   COALESCE(muted_until_ms, 0) AS muted_until_ms,
                   EXTRACT(EPOCH FROM first_seen_at) * 1000 AS first_seen_ms,
@@ -2404,10 +2584,11 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
            WHERE LOWER(COALESCE(callsign, '')) LIKE $1
               OR LOWER(hardware_id) LIKE $1
               OR LOWER(COALESCE(district, '')) LIKE $1
+              OR LOWER(COALESCE(room_code, '')) LIKE $1
               OR LOWER(COALESCE(ban_reason, '')) LIKE $1
            ORDER BY last_seen_at DESC NULLS LAST, first_seen_at DESC, hardware_id ASC
            LIMIT $2 OFFSET $3`
-        : `SELECT hardware_id, callsign, district, role, channel_id, is_private,
+        : `SELECT hardware_id, callsign, district, role, channel_id, is_private, COALESCE(room_code, '') AS room_code,
                   report_count, is_banned, COALESCE(ban_reason, '') AS ban_reason,
                   COALESCE(muted_until_ms, 0) AS muted_until_ms,
                   EXTRACT(EPOCH FROM first_seen_at) * 1000 AS first_seen_ms,
@@ -2427,20 +2608,25 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
             : (isValidTacticalCallsign(r.callsign) ? r.callsign : computeTacticalCallsign(hw));
         const mutedUntil = Number(r.muted_until_ms || 0);
         if (mutedUntil > nowMs) memoryMutedUsers.set(hw, mutedUntil);
+        const liveMeta = onlineMetaByHw.get(hw);
+        const effChannelId = liveMeta ? Number(liveMeta.channel || 1) : Number(r.channel_id || 1);
+        const effRoomCode = liveMeta ? String(liveMeta.roomCode || '') : String(r.room_code || '');
+        const effPrivate = liveMeta ? Boolean(liveMeta.isPrivate || effRoomCode) : Boolean(r.is_private || effRoomCode);
         return {
           hardware_id: hw,
           callsign: displayCallsign,
-          district: r.district || 'US',
+          district: (liveMeta && liveMeta.district) ? liveMeta.district : (r.district || 'US'),
           role: effRole,
-          channel_id: Number(r.channel_id || 1),
-          is_private: Boolean(r.is_private),
+          channel_id: effChannelId,
+          is_private: effPrivate,
+          room_code: effRoomCode,
           report_count: Number(r.report_count || 0),
           is_banned: Boolean(r.is_banned),
           ban_reason: String(r.ban_reason || ''),
           muted_until_ms: mutedUntil > nowMs ? mutedUntil : 0,
           first_seen_ms: Math.round(Number(r.first_seen_ms || 0)),
           last_seen_ms: Math.round(Number(r.last_seen_ms || 0)),
-          is_online: onlineHwIds.has(hw)
+          is_online: Boolean(liveMeta)
         };
       });
       return res.json({
@@ -2457,13 +2643,20 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
         .map((u) => {
           const effRole = roleMap[u.hardware_id] || u.role || 'user';
           const mutedUntil = Number(u.muted_until_ms || memoryMutedUsers.get(u.hardware_id) || 0);
+          const liveMeta = onlineMetaByHw.get(String(u.hardware_id));
+          const effRoomCode = liveMeta ? String(liveMeta.roomCode || '') : String(u.room_code || '');
+          const effChannelId = liveMeta ? Number(liveMeta.channel || 1) : Number(u.channel_id || 1);
+          const effPrivate = liveMeta ? Boolean(liveMeta.isPrivate || effRoomCode) : Boolean(u.is_private || effRoomCode);
           return {
             ...u,
+            channel_id: effChannelId,
+            is_private: effPrivate,
+            room_code: effRoomCode,
             role: effRole,
             callsign: effRole === 'admin' ? 'Admin' : effRole === 'moderator' ? 'Moderator' : u.callsign,
             ban_reason: String(u.ban_reason || ''),
             muted_until_ms: mutedUntil > nowMs ? mutedUntil : 0,
-            is_online: onlineHwIds.has(String(u.hardware_id))
+            is_online: Boolean(liveMeta)
           };
         })
         .filter((u) => {
@@ -2472,6 +2665,7 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
             String(u.callsign || '').toLowerCase().includes(q) ||
             String(u.hardware_id || '').toLowerCase().includes(q) ||
             String(u.district || '').toLowerCase().includes(q) ||
+            String(u.room_code || '').toLowerCase().includes(q) ||
             String(u.ban_reason || '').toLowerCase().includes(q)
           );
         })
@@ -2488,6 +2682,58 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
         users
       });
     }
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
+  try {
+    const scopeMap = new Map();
+    for (const [client, meta] of clients.entries()) {
+      if (meta.isAdmin || meta.isStealthMonitor || client.readyState !== 1) continue;
+      const ch = Number(meta.channel || 1);
+      const roomCode = String(meta.roomCode || '').trim().toUpperCase();
+      const isPrivate = Boolean(roomCode || meta.isPrivate);
+      const scopeKey = `${ch}:${roomCode}`;
+      if (!scopeMap.has(scopeKey)) {
+        scopeMap.set(scopeKey, {
+          channel_id: ch,
+          room_code: roomCode,
+          is_private: isPrivate,
+          usersByHw: new Map(),
+          anonCount: 0
+        });
+      }
+      const bucket = scopeMap.get(scopeKey);
+      const hw = meta.hardwareId ? String(meta.hardwareId).trim() : '';
+      if (hw) {
+        bucket.usersByHw.set(hw, {
+          hardware_id: hw,
+          callsign: meta.callsign || hw,
+          role: meta.role || 'user',
+          district: meta.district || ''
+        });
+      } else {
+        bucket.anonCount += 1;
+      }
+    }
+    const rooms = Array.from(scopeMap.values())
+      .map((b) => {
+        const users = Array.from(b.usersByHw.values());
+        return {
+          channel_id: b.channel_id,
+          room_code: b.room_code,
+          is_private: b.is_private,
+          user_count: users.length + b.anonCount,
+          users
+        };
+      })
+      .sort((a, b) => {
+        if (a.is_private !== b.is_private) return a.is_private ? -1 : 1;
+        return b.user_count - a.user_count || a.channel_id - b.channel_id;
+      });
+    res.json({ ok: true, rooms, total_rooms: rooms.length });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -2597,7 +2843,13 @@ app.post('/admin/users/edit', requireAnyStaffAuth, async (req, res) => {
         memoryUsers.get(hwId).ban_reason = shouldBan ? banReason : '';
       }
       cfg.banned_hardware_ids = Array.from(set);
+      if (!cfg.banned_reasons || typeof cfg.banned_reasons !== 'object') cfg.banned_reasons = {};
+      if (shouldBan && banReason) cfg.banned_reasons[hwId] = banReason;
+      else if (!shouldBan) delete cfg.banned_reasons[hwId];
       await saveConfigAndBroadcast(cfg);
+      if (shouldBan) {
+        notifyDeviceBanned(hwId, banReason);
+      }
     }
 
     if (updatedCallsign || reqDistrict) {
@@ -2740,13 +2992,6 @@ app.post('/api/user/change-callsign', async (req, res) => {
         if (userRow.rows[0].role === 'admin' || userRow.rows[0].role === 'moderator') {
           return res.status(403).json({ ok: false, error: 'অ্যাডমিন বা মডারেটর অ্যাকাউন্ট এই পদ্ধতিতে নাম পরিবর্তন করতে পারে না।' });
         }
-        if (userRow.rows[0].last_callsign_change_at) {
-          const lastChangeTime = new Date(userRow.rows[0].last_callsign_change_at).getTime();
-          const thirtyDays = 30 * 24 * 60 * 60 * 1000;
-          if (Date.now() - lastChangeTime < thirtyDays) {
-            return res.status(400).json({ ok: false, error: 'আপনি গত ১ মাসের মধ্যে নাম পরিবর্তন করেছেন। ১ মাস পূর্ণ হওয়ার আগে আবার নাম পরিবর্তন করা যাবে না।' });
-          }
-        }
       }
 
       const conflict = await pool.query(
@@ -2772,12 +3017,6 @@ app.post('/api/user/change-callsign', async (req, res) => {
         if (prev.role === 'admin' || prev.role === 'moderator') {
           return res.status(403).json({ ok: false, error: 'অ্যাডমিন বা মডারেটর অ্যাকাউন্ট এই পদ্ধতিতে নাম পরিবর্তন করতে পারে না।' });
         }
-        if (prev.lastChangeMs) {
-          const thirtyDays = 30 * 24 * 60 * 60 * 1000;
-          if (Date.now() - prev.lastChangeMs < thirtyDays) {
-            return res.status(400).json({ ok: false, error: 'আপনি গত ১ মাসের মধ্যে নাম পরিবর্তন করেছেন। ১ মাস পূর্ণ হওয়ার আগে আবার নাম পরিবর্তন করা যাবে না।' });
-          }
-        }
       }
       for (const [k, u] of memoryUsers.entries()) {
         if (k !== hwId && String(u.callsign || '').toLowerCase() === newCallsign.toLowerCase()) {
@@ -2800,11 +3039,11 @@ app.post('/api/user/change-callsign', async (req, res) => {
       memoryUsers.set(hwId, userRecord);
     }
 
-    const affectedChannels = new Set();
+    const affectedScopes = new Map();
     for (const [, meta] of clients.entries()) {
       if (meta.hardwareId === hwId) {
         meta.callsign = newCallsign;
-        affectedChannels.add(meta.channel);
+        affectedScopes.set(`${meta.channel}:${meta.roomCode || ''}`, [meta.channel, meta.roomCode || '']);
       }
     }
     const roles = await getActiveRoleOverridesMap();
@@ -2815,8 +3054,8 @@ app.post('/api/user/change-callsign', async (req, res) => {
       db_ok: Boolean(pool)
     });
     notifyUserRoleChange(hwId, 'user', newCallsign);
-    for (const ch of affectedChannels) {
-      broadcastChannelPeerCount(ch);
+    for (const [ch, room] of affectedScopes.values()) {
+      broadcastChannelPeerCount(ch, room);
     }
     await recordActivityLog({
       hardwareId: hwId,
@@ -3020,7 +3259,13 @@ app.post('/admin/ban', requireAnyStaffAuth, async (req, res) => {
     }
 
     cfg.banned_hardware_ids = Array.from(set);
+    if (!cfg.banned_reasons || typeof cfg.banned_reasons !== 'object') cfg.banned_reasons = {};
+    if (shouldBan && banReason) cfg.banned_reasons[hwId] = banReason;
+    else if (!shouldBan) delete cfg.banned_reasons[hwId];
     await saveConfigAndBroadcast(cfg);
+    if (shouldBan) {
+      notifyDeviceBanned(hwId, banReason);
+    }
     await recordActivityLog({
       hardwareId: hwId,
       role: targetRole,
@@ -3077,7 +3322,14 @@ app.post('/admin/ban/edit', requireAnyStaffAuth, async (req, res) => {
     }
 
     cfg.banned_hardware_ids = Array.from(set);
+    if (!cfg.banned_reasons || typeof cfg.banned_reasons !== 'object') cfg.banned_reasons = {};
+    if (oldHwId && oldHwId !== newHwId) delete cfg.banned_reasons[oldHwId];
+    if (shouldBan && banReason) cfg.banned_reasons[newHwId] = banReason;
+    else if (!shouldBan) delete cfg.banned_reasons[newHwId];
     await saveConfigAndBroadcast(cfg);
+    if (shouldBan) {
+      notifyDeviceBanned(newHwId, banReason);
+    }
     await recordActivityLog({
       hardwareId: newHwId,
       role: targetRole,
@@ -3140,12 +3392,16 @@ function notifyUserRoleChange(hwId, role, customCallsign = '') {
   }
 }
 
-function getChannelLiveRoster(channelId) {
+function getChannelLiveRoster(channelId, roomCode = '') {
+  const cleanRoom = String(roomCode || '').trim().toUpperCase();
   const byKey = new Map();
   let anonSeq = 0;
   for (const [client, meta] of clients.entries()) {
-    if (!meta.isAdmin && meta.channel === channelId && client.readyState === 1) {
+    if (!meta.isAdmin && !meta.isStealthMonitor && meta.channel === channelId && client.readyState === 1) {
+      const sameScope = cleanRoom ? meta.roomCode === cleanRoom : !meta.roomCode;
+      if (!sameScope) continue;
       const hw = meta.hardwareId ? String(meta.hardwareId).trim() : '';
+      if (hw && cachedBannedHardwareIds.has(hw)) continue;
       const dedupeKey = hw ? `hw:${hw}` : `sock:${++anonSeq}`;
       byKey.set(dedupeKey, {
         hardware_id: hw,
@@ -3163,20 +3419,34 @@ function getChannelLiveRoster(channelId) {
 }
 
 const channelPeerBroadcastTimers = new Map();
+const lastEmittedScopePeerCount = new Map();
 
-function flushChannelPeerCount(channelId) {
-  channelPeerBroadcastTimers.delete(channelId);
-  const roster = getChannelLiveRoster(channelId);
-  const msg = JSON.stringify({ type: 'peers', channel: channelId, count: roster.count });
-  const rosterMsg = JSON.stringify({ type: 'channel_roster', channel: channelId, peers: roster.peers });
+function flushChannelPeerCount(scopeKey, channelId, roomCode = '') {
+  channelPeerBroadcastTimers.delete(scopeKey);
+  const cleanRoom = String(roomCode || '').trim().toUpperCase();
+  const roster = getChannelLiveRoster(channelId, cleanRoom);
+  lastEmittedScopePeerCount.set(scopeKey, roster.count);
+  const msg = JSON.stringify({
+    type: 'peers',
+    channel: channelId,
+    room_code: cleanRoom,
+    count: roster.count
+  });
+  const rosterMsg = JSON.stringify({
+    type: 'channel_roster',
+    channel: channelId,
+    room_code: cleanRoom,
+    peers: roster.peers
+  });
   for (const [client, meta] of clients.entries()) {
-    if (meta.channel === channelId && client.readyState === 1) {
+    const sameScope = meta.channel === channelId && (cleanRoom ? meta.roomCode === cleanRoom : !meta.roomCode);
+    if (sameScope && client.readyState === 1) {
       try {
         if (meta.lastPeersMsg !== msg) {
           meta.lastPeersMsg = msg;
           client.send(msg);
         }
-        if ((!meta.roomCode || meta.isAdminAuthenticated) && meta.lastRosterMsg !== rosterMsg) {
+        if (meta.lastRosterMsg !== rosterMsg) {
           meta.lastRosterMsg = rosterMsg;
           client.send(rosterMsg);
         }
@@ -3185,11 +3455,24 @@ function flushChannelPeerCount(channelId) {
   }
 }
 
-function broadcastChannelPeerCount(channelId) {
-  if (channelPeerBroadcastTimers.has(channelId)) return;
-  const timer = setTimeout(() => flushChannelPeerCount(channelId), 150);
+function broadcastChannelPeerCount(channelId, roomCode = '') {
+  const cleanRoom = String(roomCode || '').trim().toUpperCase();
+  const scopeKey = `${channelId}:${cleanRoom}`;
+  const currentRoster = getChannelLiveRoster(channelId, cleanRoom);
+  const prevCount = lastEmittedScopePeerCount.get(scopeKey) || 1;
+  const delayMs = currentRoster.count >= prevCount ? 300 : 2200;
+  const existing = channelPeerBroadcastTimers.get(scopeKey);
+  if (existing) {
+    if (currentRoster.count >= prevCount && existing.delayMs > 400) {
+      clearTimeout(existing.timer);
+      channelPeerBroadcastTimers.delete(scopeKey);
+    } else {
+      return;
+    }
+  }
+  const timer = setTimeout(() => flushChannelPeerCount(scopeKey, channelId, cleanRoom), delayMs);
   if (typeof timer.unref === 'function') timer.unref();
-  channelPeerBroadcastTimers.set(channelId, timer);
+  channelPeerBroadcastTimers.set(scopeKey, { timer, delayMs });
 }
 
 function getRadioListenersSnapshot() {
@@ -3609,6 +3892,7 @@ wss.on('connection', async (ws, req) => {
   const providedPin = String(req.headers['x-admin-pin'] || parsed.query.pin || '').trim();
   const session = isAdmin && providedPin ? await resolveAdminSession(providedPin) : null;
   const isAdminAuthenticated = Boolean(session);
+  const isStealthMonitor = isAdminAuthenticated && parsed.query.stealth === '1';
 
   const clientMeta = {
     channel: initialCh,
@@ -3616,6 +3900,7 @@ wss.on('connection', async (ws, req) => {
     isPrivate: false,
     isAdmin,
     isAdminAuthenticated,
+    isStealthMonitor,
     adminRole: session?.role || null,
     hardwareId: null,
     callsign: '',
@@ -3634,7 +3919,9 @@ wss.on('connection', async (ws, req) => {
     const m = clients.get(ws);
     if (m) m.isAlive = true;
   });
-  broadcastChannelPeerCount(initialCh);
+  if (!isAdmin && !isStealthMonitor) {
+    broadcastChannelPeerCount(initialCh, '');
+  }
 
   try {
     const roles = await getActiveRoleOverridesMap();
@@ -3662,17 +3949,30 @@ wss.on('connection', async (ws, req) => {
       try {
         const msg = JSON.parse(data.toString('utf8'));
         if (msg.type === 'switch') {
+          if (meta.hardwareId && !meta.isStealthMonitor) {
+            const banCheck = await getBanInfoForHardwareId(meta.hardwareId);
+            if (banCheck.isBanned) {
+              if (ws.readyState === 1) {
+                ws.send(JSON.stringify({
+                  type: 'device_banned',
+                  hardware_id: meta.hardwareId,
+                  reason: banCheck.reason || 'নীতিমালা লঙ্ঘনের কারণে আপনাকে পার্মানেন্ট ব্যান করা হয়েছে।'
+                }));
+              }
+              return;
+            }
+          }
           const oldCh = meta.channel;
           const oldRoom = meta.roomCode;
-          if (meta.hardwareId) {
+          if (meta.hardwareId && !meta.isStealthMonitor) {
             releasePublicFloorIfHeldBy(oldCh, meta.hardwareId, 'channel_switch');
           }
-          const nextCh = Number(msg.channel || 1) || 1;
+          const nextCh = msg.channel !== undefined ? (Number(msg.channel) || 0) : 1;
           const nextRoom = String(msg.room_code || '').trim().toUpperCase().slice(0, 24);
           meta.channel = nextCh;
           meta.roomCode = nextRoom;
           meta.isPrivate = Boolean(nextRoom || msg.is_private);
-          if (meta.hardwareId && (oldCh !== nextCh || oldRoom !== nextRoom)) {
+          if (!meta.isStealthMonitor && !meta.isAdmin && meta.hardwareId && (oldCh !== nextCh || oldRoom !== nextRoom)) {
             recordActivityLog({
               hardwareId: meta.hardwareId,
               callsign: meta.callsign,
@@ -3690,21 +3990,34 @@ wss.on('connection', async (ws, req) => {
           meta.lastPeersMsg = '';
           meta.lastRosterMsg = '';
           meta.lastRolesJson = '';
-          broadcastChannelPeerCount(oldCh);
-          broadcastChannelPeerCount(nextCh);
+          if (!meta.isStealthMonitor && !meta.isAdmin) {
+            broadcastChannelPeerCount(oldCh, oldRoom);
+            broadcastChannelPeerCount(nextCh, nextRoom);
+          }
           const roles = await getActiveRoleOverridesMap();
           if (ws.readyState === 1) {
             await sendChannelRolesToSocket(ws, meta, roles);
-            if (!nextRoom) {
+            if (meta.isStealthMonitor) {
+              const roster = getChannelLiveRoster(nextCh, nextRoom);
+              ws.send(JSON.stringify({
+                type: 'monitor_switched',
+                channel: nextCh,
+                room_code: nextRoom,
+                is_private: meta.isPrivate,
+                user_count: roster.peers.length,
+                peers: roster.peers
+              }));
+            } else if (!nextRoom) {
               const floor = activePublicFloorByChannel.get(nextCh);
               ws.send(JSON.stringify(buildPublicFloorPayload(nextCh, floor)));
             }
           }
         } else if (msg.type === 'register_presence') {
+          if (meta.isStealthMonitor) return;
           const prevCh = meta.channel;
           const prevRoom = meta.roomCode;
           const prevDistrict = meta.district;
-          const nextCh = Number(msg.channel || meta.channel || 1) || 1;
+          const nextCh = msg.channel !== undefined ? Number(msg.channel || 0) : meta.channel;
           const nextRoom = String(msg.room_code || '').trim().toUpperCase().slice(0, 24);
           const nextPriv = Boolean(msg.is_private || nextRoom);
           meta.hardwareId = msg.hardware_id ? String(msg.hardware_id) : meta.hardwareId;
@@ -3720,8 +4033,25 @@ wss.on('connection', async (ws, req) => {
             callsign: msg.callsign,
             district: msg.district,
             channelId: nextCh,
-            isPrivate: nextPriv
+            isPrivate: nextPriv,
+            roomCode: nextRoom
           });
+          if (info.isBanned || (meta.hardwareId && cachedBannedHardwareIds.has(meta.hardwareId))) {
+            const finalBanReason = info.banReason || cachedBanReasons.get(meta.hardwareId || '') || 'নীতিমালা লঙ্ঘনের কারণে অ্যাডমিন থেকে আপনার ডিভাইসটি পার্মানেন্ট ব্যান করা হয়েছে।';
+            if (meta.hardwareId) {
+              cachedBannedHardwareIds.add(meta.hardwareId);
+              if (finalBanReason) cachedBanReasons.set(meta.hardwareId, finalBanReason);
+            }
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({
+                type: 'device_banned',
+                hardware_id: meta.hardwareId || '',
+                reason: finalBanReason
+              }));
+            }
+            broadcastChannelPeerCount(meta.channel, meta.roomCode);
+            return;
+          }
           meta.role = info.role || 'user';
           meta.callsign = info.callsign || String(msg.callsign || '');
           const mutedUntilMs = meta.hardwareId ? await getHardwareMutedUntilMs(meta.hardwareId) : 0;
@@ -3729,7 +4059,7 @@ wss.on('connection', async (ws, req) => {
           const firstLog = !meta.presenceLogged;
           const roomChanged = prevCh !== nextCh || prevRoom !== nextRoom;
           const areaChanged = !firstLog && !nextRoom && prevDistrict && meta.district && prevDistrict !== meta.district;
-          if (meta.hardwareId && (firstLog || roomChanged || areaChanged)) {
+          if (meta.hardwareId && !meta.isAdmin && (firstLog || roomChanged || areaChanged)) {
             meta.presenceLogged = true;
             const evtType = areaChanged
               ? 'AREA_SWITCH'
@@ -3774,8 +4104,10 @@ wss.on('connection', async (ws, req) => {
               ws.send(JSON.stringify(buildPublicFloorPayload(nextCh, floor)));
             }
           }
-          broadcastChannelPeerCount(meta.channel);
-          // Notify only peers in matching channel/scope about updated callsign (instead of global dump)
+          if (roomChanged) {
+            broadcastChannelPeerCount(prevCh, prevRoom);
+          }
+          broadcastChannelPeerCount(meta.channel, meta.roomCode);
           if (info.role === 'user' && meta.hardwareId && info.callsign) {
             const deltaPayload = JSON.stringify({
               type: 'channel_roles',
@@ -3785,8 +4117,7 @@ wss.on('connection', async (ws, req) => {
             });
             for (const [peer, peerMeta] of clients.entries()) {
               if (peer !== ws && peer.readyState === 1 && peerMeta.channel === meta.channel) {
-                const sameScope = peerMeta.isAdminAuthenticated ||
-                  (meta.roomCode ? peerMeta.roomCode === meta.roomCode : !peerMeta.roomCode);
+                const sameScope = meta.roomCode ? peerMeta.roomCode === meta.roomCode : !peerMeta.roomCode;
                 if (sameScope) {
                   try { peer.send(deltaPayload); } catch (_) {}
                 }
@@ -3794,6 +4125,19 @@ wss.on('connection', async (ws, req) => {
             }
           }
         } else if (msg.type === 'ptt_acquire') {
+          if (meta.hardwareId) {
+            const banCheck = await getBanInfoForHardwareId(meta.hardwareId);
+            if (banCheck.isBanned) {
+              if (ws.readyState === 1) {
+                ws.send(JSON.stringify({
+                  type: 'device_banned',
+                  hardware_id: meta.hardwareId,
+                  reason: banCheck.reason || 'নীতিমালা লঙ্ঘনের কারণে আপনাকে পার্মানেন্ট ব্যান করা হয়েছে।'
+                }));
+              }
+              return;
+            }
+          }
           if (meta.roomCode) {
             if (ws.readyState === 1) {
               ws.send(JSON.stringify({ type: 'ptt_grant', channel: meta.channel, hardware_id: meta.hardwareId || '' }));
@@ -4000,9 +4344,8 @@ wss.on('connection', async (ws, req) => {
         if (isAudioFrame && peer.bufferedAmount > 65536) {
           continue; // Skip slow/stalled sockets so audio queue never bloats Render bandwidth
         }
-        // Scope relay strictly to matching roomCode (or admin monitor) so private & public traffic never leak across scopes
-        const sameScope = peerMeta.isAdminAuthenticated ||
-          (meta.roomCode ? peerMeta.roomCode === meta.roomCode : !peerMeta.roomCode);
+        // Scope relay strictly to matching roomCode so private & public traffic never leak across scopes
+        const sameScope = meta.roomCode ? peerMeta.roomCode === meta.roomCode : !peerMeta.roomCode;
         if (sameScope) {
           try {
             peer.send(relayBuf, { binary: true });
@@ -4016,9 +4359,9 @@ wss.on('connection', async (ws, req) => {
     const meta = clients.get(ws);
     clients.delete(ws);
     if (meta) {
-      if (meta.hardwareId) {
+      if (meta.hardwareId && !meta.isStealthMonitor) {
         releasePublicFloorIfHeldBy(meta.channel, meta.hardwareId, 'disconnect');
-        if (meta.presenceLogged) {
+        if (meta.presenceLogged && !meta.isAdmin) {
           recordActivityLog({
             hardwareId: meta.hardwareId,
             callsign: meta.callsign,
@@ -4032,7 +4375,9 @@ wss.on('connection', async (ws, req) => {
           }).catch(() => {});
         }
       }
-      broadcastChannelPeerCount(meta.channel);
+      if (!meta.isStealthMonitor && !meta.isAdmin) {
+        broadcastChannelPeerCount(meta.channel, meta.roomCode);
+      }
       if (meta.radioListeningKey) {
         broadcastRadioListeners();
       }
