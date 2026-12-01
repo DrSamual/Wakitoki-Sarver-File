@@ -156,7 +156,7 @@ let memoryConfig = {
   startio_ads: {
     enabled: true,
     app_id: '211358130',
-    test_mode: true,
+    test_mode: false,
     skip_for_staff: true,
     banner_enabled: true,
     private_room_ad: true,
