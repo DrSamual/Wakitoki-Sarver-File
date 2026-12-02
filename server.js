@@ -8,7 +8,7 @@ const { Pool } = require('pg');
 const url = require('url');
 
 const PORT = Number(process.env.PORT || 10000);
-const SERVER_VERSION = '2.7.5';
+const SERVER_VERSION = '2.8.0';
 const ADMIN_PIN = String(process.env.ADMIN_PIN || '7788').trim();
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const PLATFORM_HINT = String(
@@ -129,6 +129,8 @@ const pool = buildPgPool(DATABASE_URL);
 
 const memoryUsers = new Map();
 const memoryRoles = new Map(); // id -> roleObj
+const memoryPayments = new Map(); // trx_id -> paymentObj
+const memoryVouchers = new Map(); // code -> voucherObj
 let nextMemoryRoleId = 1;
 const memoryServers = [
   {
@@ -143,8 +145,8 @@ const memoryServers = [
 
 let memoryConfig = {
   min_version_code: 1,
-  latest_version_code: 13,
-  latest_version_name: '2.7.5',
+  latest_version_code: 14,
+  latest_version_name: '2.8.0',
   force_update: false,
   block_offline_after_notice: true,
   apk_download_url: '',
@@ -167,6 +169,21 @@ let memoryConfig = {
   radio_default_ad_text: 'আপনি শুনছেন রেডিওলিংক। বর্তমান অনুষ্ঠান শেষ হয়েছে, পরবর্তী শো শুরু না হওয়া পর্যন্ত সাথেই থাকুন!',
   radio_bandwidth_saver: true,
   radio_stream_bitrate_kbps: 48,
+  subscription_policy: {
+    enabled: true,
+    trial_hours: 24,
+    payment_numbers: {
+      bkash: '01880582844',
+      nagad: '01880582844',
+      rocket: '01880582844'
+    },
+    packages: {
+      weekly: { price: 50, days: 7, title_bn: 'সাপ্তাহিক প্যাকেজ (৭ দিন)', enabled: true },
+      monthly: { price: 150, days: 30, title_bn: 'মাসিক প্রো প্যাকেজ (৩০ দিন)', enabled: true },
+      vip: { price: 500, days: 365, title_bn: 'ভিআইপি বাৎসরিক প্যাকেজ (৩৬৫ দিন)', enabled: true }
+    },
+    auto_sms_enabled: true
+  },
   startio_ads: {
     enabled: true,
     app_id: '211358130',
@@ -328,6 +345,37 @@ async function initDatabase() {
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS last_callsign_change_at TIMESTAMPTZ;
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS ban_reason TEXT NOT NULL DEFAULT '';
     ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS room_code TEXT NOT NULL DEFAULT '';
+    ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS subscription_tier TEXT NOT NULL DEFAULT 'trial';
+    ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours');
+    ALTER TABLE radiolink_users ADD COLUMN IF NOT EXISTS is_paid BOOLEAN NOT NULL DEFAULT FALSE;
+
+    CREATE TABLE IF NOT EXISTS radiolink_payments (
+      id SERIAL PRIMARY KEY,
+      trx_id TEXT UNIQUE NOT NULL,
+      sender_phone TEXT NOT NULL DEFAULT '',
+      amount NUMERIC(10, 2) NOT NULL DEFAULT 0,
+      gateway TEXT NOT NULL DEFAULT 'bkash',
+      claimed_by_hw_id TEXT,
+      claimed_by_callsign TEXT NOT NULL DEFAULT '',
+      is_claimed BOOLEAN NOT NULL DEFAULT FALSE,
+      package_type TEXT NOT NULL DEFAULT '',
+      captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      claimed_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_radiolink_payments_trx ON radiolink_payments (trx_id, is_claimed);
+
+    CREATE TABLE IF NOT EXISTS radiolink_vouchers (
+      code TEXT PRIMARY KEY,
+      duration_days INTEGER NOT NULL DEFAULT 7,
+      package_type TEXT NOT NULL DEFAULT 'weekly',
+      created_by TEXT NOT NULL DEFAULT 'admin',
+      is_used BOOLEAN NOT NULL DEFAULT FALSE,
+      used_by_hw_id TEXT,
+      used_by_callsign TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      used_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_radiolink_vouchers_code ON radiolink_vouchers (code, is_used);
 
     CREATE TABLE IF NOT EXISTS radiolink_activity_logs (
       id BIGSERIAL PRIMARY KEY,
@@ -515,7 +563,13 @@ async function initDatabase() {
 
   const res = await pool.query('SELECT config_json FROM radiolink_config WHERE id = 1');
   if (res.rows.length > 0 && res.rows[0].config_json) {
-    memoryConfig = { ...memoryConfig, ...res.rows[0].config_json };
+    const dbCfg = res.rows[0].config_json;
+    memoryConfig = {
+      ...memoryConfig,
+      ...dbCfg,
+      subscription_policy: sanitizeSubscriptionPolicy(dbCfg.subscription_policy, memoryConfig.subscription_policy),
+      startio_ads: sanitizeStartIoAdsConfig(dbCfg.startio_ads)
+    };
   } else {
     await pool.query(
       'INSERT INTO radiolink_config (id, config_json) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING',
@@ -842,12 +896,14 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
   const cleanRoom = String(roomCode || '').trim().toUpperCase().slice(0, 24);
   const priv = Boolean(isPrivate || cleanRoom);
 
+  const trialHours = Math.max(0, Math.min(720, Number(memoryConfig.subscription_policy?.trial_hours ?? 24) || 0));
+
   if (verifiedRole === 'admin' || verifiedRole === 'moderator') {
     const staffCallsign = verifiedRole === 'admin' ? 'Admin' : 'Moderator';
     if (pool) {
       await pool.query(
-        `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, first_seen_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+        `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, subscription_tier, valid_until, is_paid, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'vip', NOW() + INTERVAL '3650 days', TRUE, NOW(), NOW())
          ON CONFLICT (hardware_id) DO UPDATE SET
            callsign = EXCLUDED.callsign,
            district = EXCLUDED.district,
@@ -871,11 +927,15 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
         report_count: prev ? prev.report_count : 0,
         is_banned: prev ? prev.is_banned : false,
         muted_until_ms: prev ? (prev.muted_until_ms || 0) : 0,
+        subscription_tier: 'vip',
+        valid_until: new Date(Date.now() + 3650 * 86400000).toISOString(),
+        is_paid: true,
         first_seen_ms: prev ? prev.first_seen_ms : Date.now(),
         last_seen_ms: Date.now()
       });
     }
-    return { role: verifiedRole, callsign: staffCallsign };
+    const subInfo = await getUserSubscriptionInfo(hw);
+    return { role: verifiedRole, callsign: staffCallsign, subscription: subInfo };
   }
 
   // Regular user: guarantee strictly unique Bangladeshi name callsign in Neon DB / memory
@@ -884,8 +944,8 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
     for (let retry = 0; retry < 40; retry++) {
       try {
         await pool.query(
-          `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, first_seen_at, last_seen_at)
-           VALUES ($1, $2, $3, 'user', $4, $5, $6, NOW(), NOW())
+          `INSERT INTO radiolink_users (hardware_id, callsign, district, role, channel_id, is_private, room_code, subscription_tier, valid_until, is_paid, first_seen_at, last_seen_at)
+           VALUES ($1, $2, $3, 'user', $4, $5, $6, 'trial', NOW() + ($7 * INTERVAL '1 hour'), FALSE, NOW(), NOW())
            ON CONFLICT (hardware_id) DO UPDATE SET
              callsign = CASE
                WHEN radiolink_users.role = 'user'
@@ -901,7 +961,7 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
              is_private = EXCLUDED.is_private,
              room_code = EXCLUDED.room_code,
              last_seen_at = NOW()`,
-          [hw, resolvedCallsign, dist, ch, priv, cleanRoom]
+          [hw, resolvedCallsign, dist, ch, priv, cleanRoom, trialHours]
         );
         const checkRow = await pool.query(
           `SELECT callsign, is_banned, COALESCE(ban_reason, '') AS ban_reason FROM radiolink_users WHERE hardware_id = $1 LIMIT 1`,
@@ -910,7 +970,8 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
         const finalCs = checkRow.rows[0]?.callsign || resolvedCallsign;
         const rowBanned = Boolean(checkRow.rows[0]?.is_banned) || cachedBannedHardwareIds.has(hw);
         const rowReason = String(checkRow.rows[0]?.ban_reason || cachedBanReasons.get(hw) || '').trim();
-        return { role: 'user', callsign: finalCs, isBanned: rowBanned, banReason: rowReason };
+        const subInfo = await getUserSubscriptionInfo(hw);
+        return { role: 'user', callsign: finalCs, isBanned: rowBanned, banReason: rowReason, subscription: subInfo };
       } catch (err) {
         if (err && err.code === '23505') {
           resolvedCallsign = computeTacticalCallsign(hw, retry + 1 + Math.floor(Math.random() * 50));
@@ -923,7 +984,8 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
       role: 'user',
       callsign: resolvedCallsign,
       isBanned: cachedBannedHardwareIds.has(hw),
-      banReason: cachedBanReasons.get(hw) || ''
+      banReason: cachedBanReasons.get(hw) || '',
+      subscription: await getUserSubscriptionInfo(hw)
     };
   }
 
@@ -931,6 +993,7 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
   const prev = memoryUsers.get(hw);
   const isBanned = Boolean(prev?.is_banned) || cachedBannedHardwareIds.has(hw);
   const banReason = String(prev?.ban_reason || cachedBanReasons.get(hw) || '').trim();
+  const initialValidUntil = prev?.valid_until || new Date(Date.now() + trialHours * 3600000).toISOString();
   memoryUsers.set(hw, {
     hardware_id: hw,
     callsign: memCs,
@@ -942,10 +1005,14 @@ async function upsertUserPresence({ hardwareId, district, channelId, isPrivate, 
     report_count: prev ? prev.report_count : 0,
     is_banned: isBanned,
     ban_reason: banReason,
+    muted_until_ms: prev ? (prev.muted_until_ms || 0) : 0,
+    subscription_tier: prev?.subscription_tier || 'trial',
+    valid_until: initialValidUntil,
+    is_paid: Boolean(prev?.is_paid),
     first_seen_ms: prev ? prev.first_seen_ms : Date.now(),
     last_seen_ms: Date.now()
   });
-  return { role: 'user', callsign: memCs, isBanned, banReason };
+  return { role: 'user', callsign: memCs, isBanned, banReason, subscription: await getUserSubscriptionInfo(hw) };
 }
 
 async function recordUserReport({
@@ -1098,6 +1165,58 @@ async function recordUserReport({
   };
 }
 
+function sanitizeSubscriptionPolicy(raw, baseRaw = null) {
+  const base = (baseRaw && typeof baseRaw === 'object') ? baseRaw : {
+    enabled: true,
+    trial_hours: 24,
+    payment_numbers: {
+      bkash: '01880582844',
+      nagad: '01880582844',
+      rocket: '01880582844'
+    },
+    packages: {
+      weekly: { price: 50, days: 7, title_bn: 'সাপ্তাহিক প্যাকেজ (৭ দিন)', enabled: true },
+      monthly: { price: 150, days: 30, title_bn: 'মাসিক প্রো প্যাকেজ (৩০ দিন)', enabled: true },
+      vip: { price: 500, days: 365, title_bn: 'ভিআইপি বাৎসরিক প্যাকেজ (৩৬৫ দিন)', enabled: true }
+    },
+    auto_sms_enabled: true
+  };
+  if (!raw || typeof raw !== 'object') {
+    return JSON.parse(JSON.stringify(base));
+  }
+  const numsIn = (raw.payment_numbers && typeof raw.payment_numbers === 'object') ? raw.payment_numbers : {};
+  const baseNums = base.payment_numbers || {};
+  const pkgsIn = (raw.packages && typeof raw.packages === 'object') ? raw.packages : {};
+  const basePkgs = base.packages || {};
+  const sanitizePkg = (key, defPkg) => {
+    const src = (pkgsIn[key] && typeof pkgsIn[key] === 'object') ? pkgsIn[key] : {};
+    const priceNum = Number(src.price);
+    const daysNum = Number(src.days);
+    return {
+      price: Number.isFinite(priceNum) && priceNum >= 0 ? Math.round(priceNum) : defPkg.price,
+      days: Number.isFinite(daysNum) && daysNum >= 1 ? Math.round(daysNum) : defPkg.days,
+      title_bn: String(src.title_bn || defPkg.title_bn || key).trim().slice(0, 64),
+      enabled: typeof src.enabled === 'boolean' ? src.enabled : (defPkg.enabled !== false)
+    };
+  };
+  const trialNum = Number(raw.trial_hours);
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : Boolean(base.enabled),
+    trial_hours: Number.isFinite(trialNum) ? Math.max(0, Math.min(720, Math.round(trialNum))) : Number(base.trial_hours ?? 24),
+    payment_numbers: {
+      bkash: String(numsIn.bkash ?? baseNums.bkash ?? '').trim().slice(0, 24),
+      nagad: String(numsIn.nagad ?? baseNums.nagad ?? '').trim().slice(0, 24),
+      rocket: String(numsIn.rocket ?? baseNums.rocket ?? '').trim().slice(0, 24)
+    },
+    packages: {
+      weekly: sanitizePkg('weekly', basePkgs.weekly || { price: 50, days: 7, title_bn: 'সাপ্তাহিক প্যাকেজ (৭ দিন)', enabled: true }),
+      monthly: sanitizePkg('monthly', basePkgs.monthly || { price: 150, days: 30, title_bn: 'মাসিক প্রো প্যাকেজ (৩০ দিন)', enabled: true }),
+      vip: sanitizePkg('vip', basePkgs.vip || { price: 500, days: 365, title_bn: 'ভিআইপি বাৎসরিক প্যাকেজ (৩৬৫ দিন)', enabled: true })
+    },
+    auto_sms_enabled: typeof raw.auto_sms_enabled === 'boolean' ? raw.auto_sms_enabled : (base.auto_sms_enabled !== false)
+  };
+}
+
 async function getMergedAppConfig() {
   let cfg = { ...memoryConfig };
   const reasonsMap = { ...(cfg.banned_reasons || {}) };
@@ -1134,6 +1253,7 @@ async function getMergedAppConfig() {
   if (!cfg.emergency_notice) {
     cfg.emergency_notice = { active: false, message: '', severity: 'critical' };
   }
+  cfg.subscription_policy = sanitizeSubscriptionPolicy(cfg.subscription_policy, memoryConfig.subscription_policy);
   cfg.startio_ads = sanitizeStartIoAdsConfig(cfg.startio_ads);
   refreshCachedBannedHardwareIds(cfg.banned_hardware_ids, reasonsMap);
   return cfg;
@@ -1230,6 +1350,11 @@ async function saveConfigAndBroadcast(newConfig) {
     });
   } else {
     merged.startio_ads = sanitizeStartIoAdsConfig(merged.startio_ads);
+  }
+  if (newConfig && newConfig.subscription_policy && typeof newConfig.subscription_policy === 'object') {
+    merged.subscription_policy = sanitizeSubscriptionPolicy(newConfig.subscription_policy, memoryConfig.subscription_policy);
+  } else {
+    merged.subscription_policy = sanitizeSubscriptionPolicy(merged.subscription_policy, memoryConfig.subscription_policy);
   }
   const bannedList = Array.isArray(merged.banned_hardware_ids)
     ? merged.banned_hardware_ids.map((x) => String(x).trim()).filter(Boolean)
@@ -1436,12 +1561,15 @@ app.post('/api/presence', async (req, res) => {
       isPrivate: req.body?.is_private,
       roomCode: req.body?.room_code
     });
+    const policy = sanitizeSubscriptionPolicy(memoryConfig.subscription_policy);
     res.json({
       ok: true,
       role: info.role,
       callsign: info.callsign,
       is_banned: Boolean(info.isBanned),
       ban_reason: info.banReason || '',
+      subscription: info.subscription || null,
+      subscription_policy: policy,
       neon_db: Boolean(pool),
       db_ok: Boolean(pool)
     });
@@ -2248,6 +2376,11 @@ app.get('/admin/dashboard-stats', requireAnyStaffAuth, async (_req, res) => {
     let totalUsers = memoryUsers.size;
     let reportedUsers = 0;
     let mutedUsers = 0;
+    let paidUsers = 0;
+    let expiredUsers = 0;
+    let totalPaymentsAmount = 0;
+    let unclaimedPayments = 0;
+    let unusedVouchers = 0;
     let bannedUsers = (cfg.banned_hardware_ids || []).length;
     let totalServers = memoryServers.filter((s) => s.is_active).length;
 
@@ -2257,20 +2390,44 @@ app.get('/admin/dashboard-stats', requireAnyStaffAuth, async (_req, res) => {
           COUNT(*)::int AS total_users,
           COUNT(*) FILTER (WHERE report_count > 0)::int AS reported_users,
           COUNT(*) FILTER (WHERE muted_until_ms > $1)::int AS muted_users,
-          COUNT(*) FILTER (WHERE is_banned = TRUE)::int AS banned_users
+          COUNT(*) FILTER (WHERE is_banned = TRUE)::int AS banned_users,
+          COUNT(*) FILTER (WHERE is_paid = TRUE AND valid_until > NOW())::int AS paid_users,
+          COUNT(*) FILTER (WHERE role = 'user' AND (valid_until IS NULL OR valid_until <= NOW()))::int AS expired_users
         FROM radiolink_users
       `, [nowMs]);
       const row = uStats.rows[0] || {};
       totalUsers = Number(row.total_users || 0);
       reportedUsers = Number(row.reported_users || 0);
       mutedUsers = Number(row.muted_users || 0);
+      paidUsers = Number(row.paid_users || 0);
+      expiredUsers = Number(row.expired_users || 0);
       bannedUsers = Math.max(Number(row.banned_users || 0), (cfg.banned_hardware_ids || []).length);
       const sCount = await pool.query('SELECT COUNT(*)::int AS cnt FROM radiolink_servers WHERE is_active = TRUE');
       totalServers = Number(sCount.rows[0]?.cnt || 0);
+      const pStats = await pool.query(`
+        SELECT
+          COALESCE(SUM(amount), 0)::numeric(12,2) AS total_amount,
+          COUNT(*) FILTER (WHERE is_claimed = FALSE)::int AS unclaimed_cnt
+        FROM radiolink_payments
+      `);
+      totalPaymentsAmount = Number(pStats.rows[0]?.total_amount || 0);
+      unclaimedPayments = Number(pStats.rows[0]?.unclaimed_cnt || 0);
+      const vStats = await pool.query(`SELECT COUNT(*)::int AS unused_cnt FROM radiolink_vouchers WHERE is_used = FALSE`);
+      unusedVouchers = Number(vStats.rows[0]?.unused_cnt || 0);
     } else {
       for (const u of memoryUsers.values()) {
         if ((u.report_count || 0) > 0) reportedUsers++;
         if ((u.muted_until_ms || 0) > nowMs) mutedUsers++;
+        const expMs = u.valid_until ? new Date(u.valid_until).getTime() : (nowMs + 86400000);
+        if (u.is_paid && expMs > nowMs) paidUsers++;
+        if ((u.role || 'user') === 'user' && expMs <= nowMs) expiredUsers++;
+      }
+      for (const p of memoryPayments.values()) {
+        totalPaymentsAmount += Number(p.amount || 0);
+        if (!p.is_claimed) unclaimedPayments++;
+      }
+      for (const v of memoryVouchers.values()) {
+        if (!v.is_used) unusedVouchers++;
       }
     }
 
@@ -2288,6 +2445,12 @@ app.get('/admin/dashboard-stats', requireAnyStaffAuth, async (_req, res) => {
       reported_users: reportedUsers,
       muted_users: mutedUsers,
       banned_users: bannedUsers,
+      paid_users: paidUsers,
+      expired_users: expiredUsers,
+      total_payments_amount: totalPaymentsAmount,
+      unclaimed_payments: unclaimedPayments,
+      unused_vouchers: unusedVouchers,
+      subscription_enabled: Boolean(cfg.subscription_policy?.enabled),
       total_servers: totalServers,
       system_shutdown: Boolean(cfg.system_shutdown),
       public_floor_mode: floorPolicy.mode,
@@ -2611,6 +2774,9 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
         ? `SELECT hardware_id, callsign, district, role, channel_id, is_private, COALESCE(room_code, '') AS room_code,
                   report_count, is_banned, COALESCE(ban_reason, '') AS ban_reason,
                   COALESCE(muted_until_ms, 0) AS muted_until_ms,
+                  COALESCE(subscription_tier, 'trial') AS subscription_tier,
+                  valid_until,
+                  COALESCE(is_paid, FALSE) AS is_paid,
                   EXTRACT(EPOCH FROM first_seen_at) * 1000 AS first_seen_ms,
                   EXTRACT(EPOCH FROM last_seen_at) * 1000 AS last_seen_ms
            FROM radiolink_users
@@ -2624,6 +2790,9 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
         : `SELECT hardware_id, callsign, district, role, channel_id, is_private, COALESCE(room_code, '') AS room_code,
                   report_count, is_banned, COALESCE(ban_reason, '') AS ban_reason,
                   COALESCE(muted_until_ms, 0) AS muted_until_ms,
+                  COALESCE(subscription_tier, 'trial') AS subscription_tier,
+                  valid_until,
+                  COALESCE(is_paid, FALSE) AS is_paid,
                   EXTRACT(EPOCH FROM first_seen_at) * 1000 AS first_seen_ms,
                   EXTRACT(EPOCH FROM last_seen_at) * 1000 AS last_seen_ms
            FROM radiolink_users
@@ -2645,6 +2814,10 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
         const effChannelId = liveMeta ? Number(liveMeta.channel || 1) : Number(r.channel_id || 1);
         const effRoomCode = liveMeta ? String(liveMeta.roomCode || '') : String(r.room_code || '');
         const effPrivate = liveMeta ? Boolean(liveMeta.isPrivate || effRoomCode) : Boolean(r.is_private || effRoomCode);
+        const isStaffUser = effRole === 'admin' || effRole === 'moderator';
+        const validUntilMs = r.valid_until ? new Date(r.valid_until).getTime() : (nowMs + 86400000);
+        const isValid = isStaffUser || validUntilMs > nowMs;
+        const daysLeft = isStaffUser ? 9999 : Math.max(0, Math.ceil((validUntilMs - nowMs) / 86400000));
         return {
           hardware_id: hw,
           callsign: displayCallsign,
@@ -2657,6 +2830,11 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
           is_banned: Boolean(r.is_banned),
           ban_reason: String(r.ban_reason || ''),
           muted_until_ms: mutedUntil > nowMs ? mutedUntil : 0,
+          subscription_tier: isStaffUser ? 'vip' : String(r.subscription_tier || 'trial'),
+          valid_until_ms: validUntilMs,
+          is_paid: isStaffUser || Boolean(r.is_paid),
+          is_valid: isValid,
+          days_left: daysLeft,
           first_seen_ms: Math.round(Number(r.first_seen_ms || 0)),
           last_seen_ms: Math.round(Number(r.last_seen_ms || 0)),
           is_online: Boolean(liveMeta)
@@ -2680,6 +2858,10 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
           const effRoomCode = liveMeta ? String(liveMeta.roomCode || '') : String(u.room_code || '');
           const effChannelId = liveMeta ? Number(liveMeta.channel || 1) : Number(u.channel_id || 1);
           const effPrivate = liveMeta ? Boolean(liveMeta.isPrivate || effRoomCode) : Boolean(u.is_private || effRoomCode);
+          const isStaffUser = effRole === 'admin' || effRole === 'moderator';
+          const validUntilMs = u.valid_until ? new Date(u.valid_until).getTime() : (nowMs + 86400000);
+          const isValid = isStaffUser || validUntilMs > nowMs;
+          const daysLeft = isStaffUser ? 9999 : Math.max(0, Math.ceil((validUntilMs - nowMs) / 86400000));
           return {
             ...u,
             channel_id: effChannelId,
@@ -2689,6 +2871,11 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
             callsign: effRole === 'admin' ? 'Admin' : effRole === 'moderator' ? 'Moderator' : u.callsign,
             ban_reason: String(u.ban_reason || ''),
             muted_until_ms: mutedUntil > nowMs ? mutedUntil : 0,
+            subscription_tier: isStaffUser ? 'vip' : String(u.subscription_tier || 'trial'),
+            valid_until_ms: validUntilMs,
+            is_paid: isStaffUser || Boolean(u.is_paid),
+            is_valid: isValid,
+            days_left: daysLeft,
             is_online: Boolean(liveMeta)
           };
         })
@@ -2722,6 +2909,7 @@ app.get('/admin/users', requireAnyStaffAuth, async (req, res) => {
 
 app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
   try {
+    const nowMs = Date.now();
     const scopeMap = new Map();
     for (const [client, meta] of clients.entries()) {
       if (meta.isAdmin || meta.isStealthMonitor || client.readyState !== 1) continue;
@@ -2765,6 +2953,32 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
         const areaSummary = b.postal_code
           ? `পোস্টাল ${b.postal_code}${districtsSet.length > 0 ? ` (${districtsSet.join(', ')})` : ''}`
           : (districtsSet.length > 0 ? districtsSet.join(', ') : (b.room_type === 'global_public' ? 'গ্লোবাল পাবলিক' : 'সাধারণ এলাকা'));
+
+        let activeSpeaker = null;
+        if (b.is_private && b.room_code) {
+          const privSpk = activePrivateSpeakerByRoom.get(b.room_code);
+          if (privSpk && (nowMs - privSpk.lastPacketAtMs) <= 3000) {
+            activeSpeaker = {
+              hardware_id: privSpk.hardwareId,
+              callsign: privSpk.callsign,
+              role: privSpk.role,
+              started_at_ms: privSpk.startedAtMs
+            };
+          } else if (privSpk) {
+            activePrivateSpeakerByRoom.delete(b.room_code);
+          }
+        } else {
+          const floor = activePublicFloorByChannel.get(b.channel_id);
+          if (floor && (nowMs - floor.lastPacketAtMs) <= 3500) {
+            activeSpeaker = {
+              hardware_id: floor.hardwareId,
+              callsign: floor.callsign,
+              role: floor.role,
+              started_at_ms: floor.startedAtMs
+            };
+          }
+        }
+
         return {
           channel_id: b.channel_id,
           room_code: b.room_code,
@@ -2773,6 +2987,7 @@ app.get('/admin/live-rooms', requireAnyStaffAuth, (_req, res) => {
           postal_code: b.postal_code,
           area_summary: areaSummary,
           user_count: users.length + b.anonCount,
+          active_speaker: activeSpeaker,
           users
         };
       })
@@ -3402,6 +3617,691 @@ app.post('/admin/policy', requireAdminOnlyAuth, async (req, res) => {
   }
 });
 
+// ==================== PAYMENT & SUBSCRIPTION SYSTEM ====================
+
+const subscriptionValidityCache = new Map(); // hwId -> { validUntilMs, isPaid, tier }
+
+function cacheSubscriptionInfo(hwId, info) {
+  const hw = String(hwId || '').trim();
+  if (!hw || !info) return;
+  const validUntilMs = info.valid_until ? new Date(info.valid_until).getTime() : (Date.now() + 86400000);
+  subscriptionValidityCache.set(hw, {
+    validUntilMs,
+    isPaid: Boolean(info.is_paid),
+    tier: info.tier || 'trial'
+  });
+}
+
+function isSubscriptionExpiredFast(hwId) {
+  if (!memoryConfig.subscription_policy?.enabled) return false;
+  const hw = String(hwId || '').trim();
+  if (!hw) return false;
+  const cached = subscriptionValidityCache.get(hw);
+  if (cached) return cached.validUntilMs <= Date.now();
+  const memU = memoryUsers.get(hw);
+  if (memU && memU.valid_until) {
+    const ms = new Date(memU.valid_until).getTime();
+    subscriptionValidityCache.set(hw, { validUntilMs: ms, isPaid: Boolean(memU.is_paid), tier: memU.subscription_tier || 'trial' });
+    return ms <= Date.now();
+  }
+  return false;
+}
+
+function notifyUserSubscriptionUpdate(hwId, subInfo) {
+  const hw = String(hwId || '').trim();
+  if (!hw || !subInfo) return;
+  cacheSubscriptionInfo(hw, subInfo);
+  const payload = JSON.stringify({
+    type: 'subscription_updated',
+    hardware_id: hw,
+    subscription: subInfo
+  });
+  for (const [client, meta] of clients.entries()) {
+    if (meta.hardwareId === hw && client.readyState === 1) {
+      try { client.send(payload); } catch (_) {}
+    }
+  }
+}
+
+async function getUserSubscriptionInfo(hwId) {
+  const hw = String(hwId || '').trim();
+  if (!hw) return { tier: 'trial', is_paid: false, is_valid: true, days_left: 1, valid_until: null, valid_until_ms: null };
+  const staffRole = await getRoleForHardwareId(hw);
+  if (staffRole === 'admin' || staffRole === 'moderator') {
+    const exp = new Date(Date.now() + 3650 * 86400000);
+    const info = {
+      tier: 'vip',
+      is_paid: true,
+      is_valid: true,
+      days_left: 9999,
+      valid_until: exp.toISOString(),
+      valid_until_ms: exp.getTime()
+    };
+    cacheSubscriptionInfo(hw, info);
+    return info;
+  }
+  if (pool) {
+    try {
+      const res = await pool.query(
+        `SELECT subscription_tier, valid_until, is_paid,
+                GREATEST(0, CEIL(EXTRACT(EPOCH FROM (valid_until - NOW())) / 86400)) AS days_remaining
+         FROM radiolink_users WHERE hardware_id = $1 LIMIT 1`,
+        [hw]
+      );
+      if (res.rows.length > 0) {
+        const r = res.rows[0];
+        const validUntil = r.valid_until ? new Date(r.valid_until) : null;
+        const isValid = validUntil ? validUntil.getTime() > Date.now() : true;
+        const daysLeft = Number(r.days_remaining) || 0;
+        const info = {
+          tier: r.subscription_tier || 'trial',
+          is_paid: Boolean(r.is_paid),
+          is_valid: isValid,
+          days_left: daysLeft,
+          valid_until: validUntil ? validUntil.toISOString() : null,
+          valid_until_ms: validUntil ? validUntil.getTime() : null
+        };
+        cacheSubscriptionInfo(hw, info);
+        return info;
+      }
+    } catch (_) {}
+  }
+  const trialHours = Math.max(0, Math.min(720, Number(memoryConfig.subscription_policy?.trial_hours ?? 24) || 0));
+  const u = memoryUsers.get(hw);
+  const validUntil = u?.valid_until ? new Date(u.valid_until) : new Date(Date.now() + trialHours * 3600000);
+  const isValid = validUntil.getTime() > Date.now();
+  const daysLeft = Math.max(0, Math.ceil((validUntil.getTime() - Date.now()) / 86400000));
+  const info = {
+    tier: u?.subscription_tier || 'trial',
+    is_paid: Boolean(u?.is_paid),
+    is_valid: isValid,
+    days_left: daysLeft,
+    valid_until: validUntil.toISOString(),
+    valid_until_ms: validUntil.getTime()
+  };
+  cacheSubscriptionInfo(hw, info);
+  return info;
+}
+
+async function applyUserSubscriptionExtensionPg(hwId, callsignHint, days, tier) {
+  const cleanHw = String(hwId || '').trim();
+  const numDays = Math.max(1, Number(days) || 7);
+  const fallbackCs = (callsignHint && isValidTacticalCallsign(callsignHint))
+    ? String(callsignHint).trim()
+    : await allocateUniqueTacticalCallsign(cleanHw);
+  await pool.query(
+    `INSERT INTO radiolink_users (hardware_id, callsign, role, subscription_tier, valid_until, is_paid, first_seen_at, last_seen_at)
+     VALUES ($1, $2, 'user', $4, NOW() + ($3 * INTERVAL '1 day'), TRUE, NOW(), NOW())
+     ON CONFLICT (hardware_id) DO UPDATE SET
+       valid_until = (CASE WHEN radiolink_users.valid_until > NOW() THEN radiolink_users.valid_until ELSE NOW() END) + ($3 * INTERVAL '1 day'),
+       subscription_tier = $4,
+       is_paid = TRUE,
+       last_seen_at = NOW()`,
+    [cleanHw, fallbackCs, numDays, tier]
+  );
+}
+
+async function claimPaymentTrx({ hwId, callsign, trxId, packageType, requiredPrice, durationDays }) {
+  const cleanTrx = String(trxId || '').trim().toUpperCase();
+  const reqPrice = Math.max(0, Number(requiredPrice) || 0);
+  const days = Math.max(1, Number(durationDays) || 7);
+
+  if (pool) {
+    const res = await pool.query(
+      `SELECT * FROM radiolink_payments WHERE UPPER(trx_id) = UPPER($1) LIMIT 1`,
+      [cleanTrx]
+    );
+    if (res.rows.length === 0) {
+      return {
+        ok: false,
+        error: 'ট্রানজেকশন আইডি পাওয়া যায়নি। সঠিক TrxID দিন বা পেমেন্ট মেসেজ আসা পর্যন্ত কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।'
+      };
+    }
+    const pay = res.rows[0];
+    if (pay.is_claimed) {
+      return {
+        ok: false,
+        error: `এই ট্রানজেকশন আইডি (${cleanTrx}) আগেই ব্যবহার করা হয়েছে।`
+      };
+    }
+    const paidAmt = Number(pay.amount) || 0;
+    if (paidAmt < reqPrice) {
+      return {
+        ok: false,
+        error: `প্রদত্ত টাকা (৳${paidAmt}) প্যাকেজ মূল্যের (৳${reqPrice}) চেয়ে কম।`
+      };
+    }
+
+    await applyUserSubscriptionExtensionPg(hwId, callsign, days, packageType);
+    await pool.query(
+      `UPDATE radiolink_payments
+       SET is_claimed = TRUE,
+           claimed_by_hw_id = $1,
+           claimed_by_callsign = $2,
+           package_type = $3,
+           claimed_at = NOW()
+       WHERE UPPER(trx_id) = UPPER($4)`,
+      [hwId, callsign, packageType, cleanTrx]
+    );
+
+    const updated = await getUserSubscriptionInfo(hwId);
+    notifyUserSubscriptionUpdate(hwId, updated);
+    await recordActivityLog({
+      hardwareId: hwId,
+      callsign: callsign || '',
+      eventType: 'PAYMENT_CLAIMED',
+      details: `Claimed TrxID ${cleanTrx} (৳${paidAmt}) -> ${packageType} (+${days}d)`
+    });
+    return {
+      ok: true,
+      message: `অভিনন্দন! আপনার ${packageType} প্যাকেজ (${days} দিন) সফলভাবে সক্রিয় হয়েছে।`,
+      subscription: updated
+    };
+  }
+
+  const pay = memoryPayments.get(cleanTrx);
+  if (!pay) {
+    return {
+      ok: false,
+      error: 'ট্রানজেকশন আইডি পাওয়া যায়নি। সঠিক TrxID দিন বা পেমেন্ট মেসেজ আসা পর্যন্ত কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।'
+    };
+  }
+  if (pay.is_claimed) {
+    return { ok: false, error: `এই ট্রানজেকশন আইডি (${cleanTrx}) আগেই ব্যবহার করা হয়েছে।` };
+  }
+  const paidAmt = Number(pay.amount) || 0;
+  if (paidAmt < reqPrice) {
+    return {
+      ok: false,
+      error: `প্রদত্ত টাকা (৳${paidAmt}) প্যাকেজ মূল্যের (৳${reqPrice}) চেয়ে কম।`
+    };
+  }
+  pay.is_claimed = true;
+  pay.claimed_by_hw_id = hwId;
+  pay.claimed_by_callsign = callsign;
+  pay.claimed_at = new Date().toISOString();
+  pay.package_type = packageType;
+
+  const u = memoryUsers.get(hwId) || {
+    hardware_id: hwId,
+    callsign: callsign || await allocateUniqueTacticalCallsign(hwId),
+    role: 'user',
+    first_seen_ms: Date.now(),
+    last_seen_ms: Date.now()
+  };
+  const currentExp = u.valid_until ? new Date(u.valid_until).getTime() : Date.now();
+  const base = Math.max(Date.now(), currentExp);
+  const newExp = new Date(base + days * 86400000);
+  u.valid_until = newExp.toISOString();
+  u.subscription_tier = packageType;
+  u.is_paid = true;
+  memoryUsers.set(hwId, u);
+
+  const updated = await getUserSubscriptionInfo(hwId);
+  notifyUserSubscriptionUpdate(hwId, updated);
+  await recordActivityLog({
+    hardwareId: hwId,
+    callsign: u.callsign || '',
+    eventType: 'PAYMENT_CLAIMED',
+    details: `Claimed TrxID ${cleanTrx} (৳${paidAmt}) -> ${packageType} (+${days}d)`
+  });
+  return {
+    ok: true,
+    message: `অভিনন্দন! আপনার ${packageType} প্যাকেজ (${days} দিন) সফলভাবে সক্রিয় হয়েছে।`,
+    subscription: updated
+  };
+}
+
+async function redeemVoucherCode({ hwId, callsign, code }) {
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (pool) {
+    const res = await pool.query(
+      `SELECT * FROM radiolink_vouchers WHERE UPPER(code) = UPPER($1) LIMIT 1`,
+      [cleanCode]
+    );
+    if (res.rows.length === 0) {
+      return { ok: false, error: 'ভাউচার কোডটি সঠিক নয়।' };
+    }
+    const v = res.rows[0];
+    if (v.is_used) {
+      return { ok: false, error: 'এই ভাউচার কোডটি ইতিমধ্যে ব্যবহৃত হয়ে গেছে।' };
+    }
+    const days = Math.max(1, Number(v.duration_days) || 7);
+    const tier = v.package_type || 'weekly';
+    await applyUserSubscriptionExtensionPg(hwId, callsign, days, tier);
+    await pool.query(
+      `UPDATE radiolink_vouchers
+       SET is_used = TRUE,
+           used_by_hw_id = $1,
+           used_by_callsign = $2,
+           used_at = NOW()
+       WHERE UPPER(code) = UPPER($3)`,
+      [hwId, callsign, cleanCode]
+    );
+    const updated = await getUserSubscriptionInfo(hwId);
+    notifyUserSubscriptionUpdate(hwId, updated);
+    await recordActivityLog({
+      hardwareId: hwId,
+      callsign: callsign || '',
+      eventType: 'VOUCHER_REDEEMED',
+      details: `Redeemed voucher ${cleanCode} (+${days}d, ${tier})`
+    });
+    return {
+      ok: true,
+      message: `ভাউচার সফল হয়েছে! আপনার একাউন্টে +${days} দিন মেয়াদ যোগ হয়েছে।`,
+      days_added: days,
+      subscription: updated
+    };
+  }
+
+  const v = memoryVouchers.get(cleanCode);
+  if (!v || v.is_used) {
+    return { ok: false, error: 'ভাউচার কোডটি সঠিক নয় বা ইতিমধ্যে ব্যবহৃত।' };
+  }
+  const days = Math.max(1, Number(v.duration_days) || 7);
+  v.is_used = true;
+  v.used_by_hw_id = hwId;
+  v.used_by_callsign = callsign;
+  v.used_at = new Date().toISOString();
+
+  const u = memoryUsers.get(hwId) || {
+    hardware_id: hwId,
+    callsign: callsign || await allocateUniqueTacticalCallsign(hwId),
+    role: 'user',
+    first_seen_ms: Date.now(),
+    last_seen_ms: Date.now()
+  };
+  const currentExp = u.valid_until ? new Date(u.valid_until).getTime() : Date.now();
+  const base = Math.max(Date.now(), currentExp);
+  const newExp = new Date(base + days * 86400000);
+  u.valid_until = newExp.toISOString();
+  u.subscription_tier = v.package_type || 'weekly';
+  u.is_paid = true;
+  memoryUsers.set(hwId, u);
+
+  const updated = await getUserSubscriptionInfo(hwId);
+  notifyUserSubscriptionUpdate(hwId, updated);
+  return {
+    ok: true,
+    message: `ভাউচার সফল হয়েছে (+${days} দিন)।`,
+    days_added: days,
+    subscription: updated
+  };
+}
+
+async function recordIncomingPayment({ trxId, amount, senderPhone, gateway, rawSms }) {
+  const cleanTrx = String(trxId || '').trim().toUpperCase();
+  const amt = Number(amount) || 0;
+  if (!cleanTrx || amt <= 0) return false;
+
+  if (pool) {
+    const res = await pool.query(
+      `INSERT INTO radiolink_payments (trx_id, sender_phone, amount, gateway, is_claimed, captured_at)
+       VALUES ($1, $2, $3, $4, FALSE, NOW())
+       ON CONFLICT (trx_id) DO NOTHING
+       RETURNING id`,
+      [cleanTrx, senderPhone || '', amt, gateway || 'bkash']
+    );
+    return (res.rowCount || 0) > 0;
+  }
+  if (memoryPayments.has(cleanTrx)) return false;
+  memoryPayments.set(cleanTrx, {
+    trx_id: cleanTrx,
+    sender_phone: senderPhone || '',
+    amount: amt,
+    gateway: gateway || 'bkash',
+    raw_sms: rawSms || '',
+    is_claimed: false,
+    captured_at: new Date().toISOString()
+  });
+  return true;
+}
+
+async function fetchAdminPayments() {
+  if (pool) {
+    const res = await pool.query(
+      `SELECT id, trx_id, sender_phone, amount, gateway, is_claimed, claimed_by_callsign, claimed_by_hw_id, package_type, captured_at, claimed_at
+       FROM radiolink_payments ORDER BY captured_at DESC LIMIT 100`
+    );
+    return res.rows;
+  }
+  return Array.from(memoryPayments.values()).reverse().slice(0, 100);
+}
+
+async function fetchAdminVouchers() {
+  if (pool) {
+    const res = await pool.query(
+      `SELECT code, duration_days, package_type, created_by, is_used, used_by_callsign, used_by_hw_id, created_at, used_at
+       FROM radiolink_vouchers ORDER BY created_at DESC LIMIT 100`
+    );
+    return res.rows;
+  }
+  return Array.from(memoryVouchers.values()).reverse().slice(0, 100);
+}
+
+async function generateVoucherBatch({ durationDays = 7, count = 5, packageType = 'weekly', createdBy = 'admin' }) {
+  const list = [];
+  const safeCount = Math.min(Math.max(1, count), 50);
+  const prefix = durationDays >= 365 ? 'RL-VIP' : (durationDays >= 30 ? 'RL-30D' : 'RL-7D');
+  for (let i = 0; i < safeCount; i++) {
+    let code = '';
+    for (let t = 0; t < 10; t++) {
+      const rand = Math.floor(1000 + Math.random() * 9000);
+      const candidate = `${prefix}-${rand}`;
+      if (!memoryVouchers.has(candidate)) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) code = `${prefix}-${Date.now().toString().slice(-5)}`;
+    if (pool) {
+      await pool.query(
+        `INSERT INTO radiolink_vouchers (code, duration_days, package_type, created_by, is_used, created_at)
+         VALUES ($1, $2, $3, $4, FALSE, NOW())
+         ON CONFLICT (code) DO NOTHING`,
+        [code, durationDays, packageType, createdBy]
+      );
+    } else {
+      memoryVouchers.set(code, {
+        code,
+        duration_days: durationDays,
+        package_type: packageType,
+        created_by: createdBy,
+        is_used: false,
+        created_at: new Date().toISOString()
+      });
+    }
+    list.push({ code, duration_days: durationDays, package_type: packageType });
+  }
+  return list;
+}
+
+async function grantUserSubscription({ hwId, days = 30, tier = 'monthly', trxId = '' }) {
+  const cleanHw = String(hwId || '').trim();
+  if (!cleanHw) return false;
+  const numDays = Math.max(1, Number(days) || 30);
+  const cleanTrx = String(trxId || '').trim().toUpperCase();
+
+  if (pool) {
+    await applyUserSubscriptionExtensionPg(cleanHw, '', numDays, tier);
+    if (cleanTrx) {
+      await pool.query(
+        `UPDATE radiolink_payments SET is_claimed = TRUE, claimed_by_hw_id = $1, claimed_at = NOW(), package_type = $2
+         WHERE UPPER(trx_id) = UPPER($3)`,
+        [cleanHw, tier, cleanTrx]
+      );
+    }
+    const updated = await getUserSubscriptionInfo(cleanHw);
+    notifyUserSubscriptionUpdate(cleanHw, updated);
+    return true;
+  }
+
+  const u = memoryUsers.get(cleanHw) || {
+    hardware_id: cleanHw,
+    callsign: await allocateUniqueTacticalCallsign(cleanHw),
+    role: 'user',
+    first_seen_ms: Date.now(),
+    last_seen_ms: Date.now()
+  };
+  const currentExp = u.valid_until ? new Date(u.valid_until).getTime() : Date.now();
+  const base = Math.max(Date.now(), currentExp);
+  const newExp = new Date(base + numDays * 86400000);
+  u.valid_until = newExp.toISOString();
+  u.subscription_tier = tier;
+  u.is_paid = true;
+  memoryUsers.set(cleanHw, u);
+
+  if (cleanTrx && memoryPayments.has(cleanTrx)) {
+    const p = memoryPayments.get(cleanTrx);
+    p.is_claimed = true;
+    p.claimed_by_hw_id = cleanHw;
+    p.claimed_by_callsign = u.callsign || '';
+    p.package_type = tier;
+    p.claimed_at = new Date().toISOString();
+  }
+
+  const updated = await getUserSubscriptionInfo(cleanHw);
+  notifyUserSubscriptionUpdate(cleanHw, updated);
+  return true;
+}
+
+// Public Subscription & Payment Endpoints
+app.get('/api/subscription/status', async (req, res) => {
+  try {
+    const hw = String(req.query.hw_id || '').trim();
+    if (!hw) return res.status(400).json({ ok: false, error: 'hardware_id required' });
+    const cfg = await getMergedAppConfig();
+    const policy = sanitizeSubscriptionPolicy(cfg.subscription_policy);
+    const sub = await getUserSubscriptionInfo(hw);
+    res.json({
+      ok: true,
+      ...sub,
+      subscription_policy: policy,
+      packages: policy.packages,
+      payment_numbers: policy.payment_numbers
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/payment/claim-trx', async (req, res) => {
+  try {
+    const hw = String(req.body?.hw_id || '').trim();
+    const callsign = String(req.body?.callsign || '').trim();
+    const rawTrx = String(req.body?.trx_id || '').trim().toUpperCase();
+    const tier = String(req.body?.package_type || 'weekly').trim().toLowerCase();
+
+    if (!hw || !rawTrx) {
+      return res.status(400).json({ ok: false, error: 'হার্ডওয়্যার আইডি ও TrxID আবশ্যক' });
+    }
+
+    const cfg = await getMergedAppConfig();
+    const policy = sanitizeSubscriptionPolicy(cfg.subscription_policy);
+    const pkg = policy.packages?.[tier] || policy.packages?.weekly || { price: 50, days: 7 };
+    const result = await claimPaymentTrx({
+      hwId: hw,
+      callsign: callsign,
+      trxId: rawTrx,
+      packageType: tier,
+      requiredPrice: pkg.price,
+      durationDays: pkg.days
+    });
+
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/payment/redeem-voucher', async (req, res) => {
+  try {
+    const hw = String(req.body?.hw_id || '').trim();
+    const callsign = String(req.body?.callsign || '').trim();
+    const code = String(req.body?.code || '').trim().toUpperCase();
+
+    if (!hw || !code) {
+      return res.status(400).json({ ok: false, error: 'ভাউচার কোড দিন' });
+    }
+
+    const result = await redeemVoucherCode({ hwId: hw, callsign: callsign, code: code });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Admin Payment Endpoints & User Direct Warning
+app.post('/admin/users/warn', requireAnyStaffAuth, async (req, res) => {
+  try {
+    const hwId = String(req.body?.hardware_id || '').trim();
+    const message = String(req.body?.message || '').trim().slice(0, 240);
+    if (!hwId || !message) {
+      return res.status(400).json({ ok: false, error: 'hardware_id and message required' });
+    }
+    let delivered = 0;
+    const warnPayload = JSON.stringify({
+      type: 'admin_warning',
+      hardware_id: hwId,
+      message,
+      from_role: req.adminSession?.role || 'admin',
+      from_label: req.adminSession?.label || 'Admin',
+      ts: Date.now()
+    });
+    for (const [client, meta] of clients.entries()) {
+      if (meta.hardwareId === hwId && client.readyState === 1) {
+        try {
+          client.send(warnPayload);
+          delivered++;
+        } catch (_) {}
+      }
+    }
+    await recordActivityLog({
+      hardwareId: hwId,
+      role: await getRoleForHardwareId(hwId),
+      eventType: 'ADMIN_WARNING',
+      details: `Warning from ${req.adminSession?.label || 'Admin'}: ${message}`
+    });
+    res.json({ ok: true, hardware_id: hwId, delivered });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/payment/incoming-sms', requireAnyStaffAuth, async (req, res) => {
+  try {
+    const trxId = String(req.body?.trx_id || '').trim().toUpperCase();
+    const amount = Number(req.body?.amount) || 0;
+    const phone = String(req.body?.sender_phone || '').trim();
+    const gateway = String(req.body?.gateway || 'bkash').trim().toLowerCase();
+    const rawSms = String(req.body?.raw_sms || '').trim();
+
+    if (!trxId || amount <= 0) {
+      return res.status(400).json({ ok: false, error: 'TrxID and amount > 0 required' });
+    }
+
+    const inserted = await recordIncomingPayment({
+      trxId,
+      amount,
+      senderPhone: phone,
+      gateway,
+      rawSms
+    });
+
+    if (inserted) {
+      await recordActivityLog({
+        hardwareId: req.adminSession?.hardware_id || 'auto_sms',
+        callsign: req.adminSession?.label || 'Auto-SMS',
+        role: req.adminSession?.role || 'admin',
+        eventType: 'PAYMENT_SMS_CAPTURED',
+        details: `${gateway.toUpperCase()} TrxID ${trxId} • ৳${amount}${phone ? ` from ${phone}` : ''}`
+      });
+    }
+
+    res.json({ ok: true, inserted });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/admin/payments', requireAnyStaffAuth, async (_req, res) => {
+  try {
+    const list = await fetchAdminPayments();
+    res.json({ ok: true, payments: list });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/payments/manual-approve', requireAnyStaffAuth, async (req, res) => {
+  try {
+    const hw = String(req.body?.hardware_id || '').trim();
+    const days = Number(req.body?.days) || 30;
+    const tier = String(req.body?.tier || 'monthly').trim();
+    const trxId = String(req.body?.trx_id || '').trim().toUpperCase();
+    if (!hw) return res.status(400).json({ ok: false, error: 'hardware_id required' });
+
+    const ok = await grantUserSubscription({ hwId: hw, days, tier, trxId });
+    await recordActivityLog({
+      hardwareId: hw,
+      role: 'user',
+      eventType: 'PAYMENT_MANUAL_APPROVE',
+      details: `Approved +${days}d (${tier})${trxId ? ` Trx:${trxId}` : ''} by ${req.adminSession?.label || 'Admin'}`
+    });
+    res.json({ ok, message: `${days} দিন মেয়াদ সফলভাবে যুক্ত হয়েছে।`, subscription: await getUserSubscriptionInfo(hw) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/admin/vouchers', requireAnyStaffAuth, async (_req, res) => {
+  try {
+    const list = await fetchAdminVouchers();
+    res.json({ ok: true, vouchers: list });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/vouchers/generate', requireAdminOnlyAuth, async (req, res) => {
+  try {
+    const days = Number(req.body?.duration_days) || 7;
+    const count = Number(req.body?.count) || 5;
+    const pkg = String(req.body?.package_type || (days >= 365 ? 'vip' : (days >= 30 ? 'monthly' : 'weekly'))).trim();
+    const createdBy = req.adminSession?.role || 'super_admin';
+
+    const generated = await generateVoucherBatch({ durationDays: days, count, packageType: pkg, createdBy });
+    await recordActivityLog({
+      hardwareId: req.adminSession?.hardware_id || 'admin',
+      callsign: req.adminSession?.label || 'Admin',
+      role: createdBy,
+      eventType: 'VOUCHERS_GENERATED',
+      details: `Generated ${generated.length} vouchers (${days}d / ${pkg})`
+    });
+    res.json({ ok: true, vouchers: generated });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/users/extend-validity', requireAnyStaffAuth, async (req, res) => {
+  try {
+    const hw = String(req.body?.hardware_id || '').trim();
+    const days = Number(req.body?.days) || 30;
+    const tier = String(req.body?.tier || (days >= 365 ? 'vip' : (days >= 30 ? 'monthly' : 'weekly'))).trim();
+    if (!hw) return res.status(400).json({ ok: false, error: 'hardware_id required' });
+
+    const ok = await grantUserSubscription({ hwId: hw, days, tier });
+    await recordActivityLog({
+      hardwareId: hw,
+      role: 'user',
+      eventType: 'SUBSCRIPTION_EXTENDED',
+      details: `Extended +${days}d (${tier}) by ${req.adminSession?.label || 'Staff'}`
+    });
+    res.json({ ok, message: `${days} দিন মেয়াদ সফলভাবে যুক্ত হয়েছে।`, subscription: await getUserSubscriptionInfo(hw) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/payment-settings', requireAdminOnlyAuth, async (req, res) => {
+  try {
+    const cfg = await getMergedAppConfig();
+    const updatedPolicy = sanitizeSubscriptionPolicy(req.body, cfg.subscription_policy);
+    await saveConfigAndBroadcast({ subscription_policy: updatedPolicy });
+    await recordActivityLog({
+      hardwareId: req.adminSession?.hardware_id || 'admin',
+      callsign: req.adminSession?.label || 'Admin',
+      role: req.adminSession?.role || 'admin',
+      eventType: 'PAYMENT_POLICY_UPDATE',
+      details: `PaidMode=${updatedPolicy.enabled ? 'ON' : 'OFF'}, Trial=${updatedPolicy.trial_hours}h, bKash=${updatedPolicy.payment_numbers?.bkash || ''}`
+    });
+    res.json({ ok: true, subscription_policy: updatedPolicy });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 // WebSocket Relay Server
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
@@ -3719,6 +4619,7 @@ function broadcastRadioListeners() {
 }
 
 const activePublicFloorByChannel = new Map(); // channelId -> { hardwareId, callsign, role, startedAtMs, lastPacketAtMs, lastSpeechAtMs, timer }
+const activePrivateSpeakerByRoom = new Map(); // roomCode -> { hardwareId, callsign, role, startedAtMs, lastPacketAtMs }
 const recentFloorCooldownByChannel = new Map(); // channelId -> Map<hardwareId, blockedUntilMs>
 
 function getPublicFloorPolicy() {
@@ -4151,6 +5052,8 @@ wss.on('connection', async (ws, req) => {
               hardware_id: meta.hardwareId,
               role: info.role,
               callsign: info.callsign,
+              subscription: info.subscription || null,
+              subscription_policy: sanitizeSubscriptionPolicy(memoryConfig.subscription_policy),
               db_ok: Boolean(pool)
             }));
             await sendChannelRolesToSocket(ws, meta, roles, true);
@@ -4195,12 +5098,33 @@ wss.on('connection', async (ws, req) => {
               }
               return;
             }
+            const isStaffMeta = meta.role === 'admin' || meta.role === 'moderator';
+            if (memoryConfig.subscription_policy?.enabled && !isStaffMeta) {
+              const subCheck = await getUserSubscriptionInfo(meta.hardwareId);
+              if (!subCheck.is_valid) {
+                if (ws.readyState === 1) {
+                  ws.send(JSON.stringify({
+                    type: 'subscription_expired',
+                    hardware_id: meta.hardwareId,
+                    subscription: subCheck
+                  }));
+                }
+                return;
+              }
+            }
           }
           if (meta.roomCode) {
             if (ws.readyState === 1) {
               ws.send(JSON.stringify({ type: 'ptt_grant', channel: meta.channel, hardware_id: meta.hardwareId || '' }));
             }
             const nowMs = Date.now();
+            activePrivateSpeakerByRoom.set(meta.roomCode, {
+              hardwareId: meta.hardwareId || '',
+              callsign: meta.callsign || 'Speaker',
+              role: meta.role || 'user',
+              startedAtMs: activePrivateSpeakerByRoom.get(meta.roomCode)?.startedAtMs || nowMs,
+              lastPacketAtMs: nowMs
+            });
             if (meta.hardwareId && (nowMs - (meta.lastPrivatePttLogMs || 0)) > 15000) {
               meta.lastPrivatePttLogMs = nowMs;
               recordActivityLog({
@@ -4376,6 +5300,26 @@ wss.on('connection', async (ws, req) => {
       return;
     }
 
+    if (pktType === 0x03 || pktType === 0x04 || pktType === 0x11 || pktType === 0x12) {
+      const isStaffMeta = meta.role === 'admin' || meta.role === 'moderator';
+      if (memoryConfig.subscription_policy?.enabled && !isStaffMeta && meta.hardwareId && isSubscriptionExpiredFast(meta.hardwareId)) {
+        return;
+      }
+      if (meta.roomCode) {
+        const nowMs = Date.now();
+        const prevSpk = activePrivateSpeakerByRoom.get(meta.roomCode);
+        activePrivateSpeakerByRoom.set(meta.roomCode, {
+          hardwareId: meta.hardwareId || '',
+          callsign: meta.callsign || 'Speaker',
+          role: meta.role || 'user',
+          startedAtMs: (prevSpk && prevSpk.hardwareId === (meta.hardwareId || '') && (nowMs - prevSpk.lastPacketAtMs) <= 3000)
+            ? prevSpk.startedAtMs
+            : nowMs,
+          lastPacketAtMs: nowMs
+        });
+      }
+    }
+
     if (!meta.roomCode && (pktType === 0x03 || pktType === 0x04)) {
       const mutedUntil = meta.hardwareId ? await getHardwareMutedUntilMs(meta.hardwareId) : 0;
       if (mutedUntil > Date.now()) {
@@ -4420,6 +5364,12 @@ wss.on('connection', async (ws, req) => {
     if (meta) {
       if (meta.hardwareId && !meta.isStealthMonitor) {
         releasePublicFloorIfHeldBy(meta.channel, meta.hardwareId, 'disconnect');
+        if (meta.roomCode) {
+          const curPriv = activePrivateSpeakerByRoom.get(meta.roomCode);
+          if (curPriv && curPriv.hardwareId === meta.hardwareId) {
+            activePrivateSpeakerByRoom.delete(meta.roomCode);
+          }
+        }
         if (meta.presenceLogged && !meta.isAdmin) {
           recordActivityLog({
             hardwareId: meta.hardwareId,
@@ -4444,13 +5394,36 @@ wss.on('connection', async (ws, req) => {
   });
 });
 
-initDatabase()
-  .then(() => {
-    server.listen(PORT, '0.0.0.0', () => {
-      console.log(`RadioLink Universal Relay (${PLATFORM_HINT}) + Neon DB listening on port ${PORT}`);
+if (require.main === module) {
+  initDatabase()
+    .then(() => {
+      server.listen(PORT, '0.0.0.0', () => {
+        console.log(`RadioLink Universal Relay (${PLATFORM_HINT}) + Neon DB listening on port ${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Database initialization failed:', err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Database initialization failed:', err);
-    process.exit(1);
-  });
+}
+
+module.exports = {
+  app,
+  server,
+  wss,
+  initDatabase,
+  getMergedAppConfig,
+  sanitizeSubscriptionPolicy,
+  getUserSubscriptionInfo,
+  recordIncomingPayment,
+  claimPaymentTrx,
+  redeemVoucherCode,
+  generateVoucherBatch,
+  grantUserSubscription,
+  memoryConfig,
+  memoryUsers,
+  memoryPayments,
+  memoryVouchers,
+  memoryRoles,
+  clients
+};
