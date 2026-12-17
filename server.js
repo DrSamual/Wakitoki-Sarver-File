@@ -8,7 +8,7 @@ const { Pool } = require('pg');
 const url = require('url');
 
 const PORT = Number(process.env.PORT || 10000);
-const SERVER_VERSION = '2.8.0';
+const SERVER_VERSION = '3.0.0';
 const ADMIN_PIN = String(process.env.ADMIN_PIN || '7788').trim();
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const PLATFORM_HINT = String(
@@ -145,8 +145,8 @@ const memoryServers = [
 
 let memoryConfig = {
   min_version_code: 1,
-  latest_version_code: 14,
-  latest_version_name: '2.8.0',
+  latest_version_code: 16,
+  latest_version_name: '3.0.0',
   force_update: false,
   block_offline_after_notice: true,
   apk_download_url: '',
@@ -169,39 +169,42 @@ let memoryConfig = {
   radio_default_ad_text: 'আপনি শুনছেন রেডিওলিংক। বর্তমান অনুষ্ঠান শেষ হয়েছে, পরবর্তী শো শুরু না হওয়া পর্যন্ত সাথেই থাকুন!',
   radio_bandwidth_saver: true,
   radio_stream_bitrate_kbps: 48,
+  app_free_mode: true,
   subscription_policy: {
-    enabled: true,
+    enabled: false,
     trial_hours: 24,
     payment_numbers: {
-      bkash: '01880582844',
-      nagad: '01880582844',
-      rocket: '01880582844'
+      bkash: '',
+      nagad: '',
+      rocket: ''
     },
     packages: {
-      weekly: { price: 50, days: 7, title_bn: 'সাপ্তাহিক প্যাকেজ (৭ দিন)', enabled: true },
-      monthly: { price: 150, days: 30, title_bn: 'মাসিক প্রো প্যাকেজ (৩০ দিন)', enabled: true },
-      vip: { price: 500, days: 365, title_bn: 'ভিআইপি বাৎসরিক প্যাকেজ (৩৬৫ দিন)', enabled: true }
+      weekly: { price: 50, days: 7, title_bn: 'সাপ্তাহিক প্যাকেজ (৭ দিন)', enabled: false },
+      monthly: { price: 150, days: 30, title_bn: 'মাসিক প্রো প্যাকেজ (৩০ দিন)', enabled: false },
+      vip: { price: 500, days: 365, title_bn: 'ভিআইপি বাৎসরিক প্যাকেজ (৩৬৫ দিন)', enabled: false }
     },
-    auto_sms_enabled: true
+    auto_sms_enabled: false
   },
-  startio_ads: {
+  monetag_ads: {
     enabled: true,
-    app_id: '211358130',
-    test_mode: false,
-    skip_for_staff: true,
-    banner_enabled: true,
-    private_room_ad: true,
-    global_room_ad: true,
-    callsign_reward_step: 2,
-    fm_switch_every_n: 3,
-    screen_change_every_n: 3,
-    screen_change_cooldown_sec: 45,
-    ring_spam_taps: 3,
-    ring_spam_window_sec: 25,
-    ptt_spam_taps: 5,
-    ptt_spam_window_sec: 15,
-    smart_action_every_n: 4,
-    interstitial_cooldown_sec: 45
+    direct_link_url: '',
+    secondary_link_url: '',
+    zone_id: '',
+    required_watch_sec: 12,
+    auto_watch_sec: 8,
+    unlock_duration_min: 60,
+    bypass_when_app_free: false,
+    rotate_links: true,
+    smart_auto_enabled: true,
+    smart_cooldown_sec: 90,
+    screen_change_ad_every_n: 4,
+    fm_switch_ad_every_n: 3,
+    smart_action_ad_every_n: 5,
+    gate_private_room: true,
+    gate_fm_radio: true,
+    gate_callsign_edit: true,
+    gate_area_change: false,
+    gate_audio_pro: true
   }
 };
 
@@ -567,8 +570,9 @@ async function initDatabase() {
     memoryConfig = {
       ...memoryConfig,
       ...dbCfg,
+      app_free_mode: typeof dbCfg.app_free_mode === 'boolean' ? dbCfg.app_free_mode : Boolean(memoryConfig.app_free_mode),
       subscription_policy: sanitizeSubscriptionPolicy(dbCfg.subscription_policy, memoryConfig.subscription_policy),
-      startio_ads: sanitizeStartIoAdsConfig(dbCfg.startio_ads)
+      monetag_ads: sanitizeMonetagAdsConfig(dbCfg.monetag_ads, memoryConfig.monetag_ads)
     };
   } else {
     await pool.query(
@@ -1253,58 +1257,71 @@ async function getMergedAppConfig() {
   if (!cfg.emergency_notice) {
     cfg.emergency_notice = { active: false, message: '', severity: 'critical' };
   }
+  cfg.app_free_mode = typeof cfg.app_free_mode === 'boolean' ? cfg.app_free_mode : Boolean(memoryConfig.app_free_mode);
   cfg.subscription_policy = sanitizeSubscriptionPolicy(cfg.subscription_policy, memoryConfig.subscription_policy);
-  cfg.startio_ads = sanitizeStartIoAdsConfig(cfg.startio_ads);
+  cfg.monetag_ads = sanitizeMonetagAdsConfig(cfg.monetag_ads, memoryConfig.monetag_ads);
   refreshCachedBannedHardwareIds(cfg.banned_hardware_ids, reasonsMap);
   return cfg;
 }
 
-function sanitizeStartIoAdsConfig(raw) {
-  const def = {
+function sanitizeHttpAdUrl(raw) {
+  const s = String(raw || '').trim().slice(0, 500);
+  if (!s) return '';
+  return /^https?:\/\/.+/i.test(s) ? s : '';
+}
+
+function sanitizeMonetagAdsConfig(raw, fallback = null) {
+  const base = fallback && typeof fallback === 'object' ? fallback : {
     enabled: true,
-    app_id: '211358130',
-    test_mode: false,
-    skip_for_staff: true,
-    banner_enabled: true,
-    private_room_ad: true,
-    global_room_ad: true,
-    callsign_reward_step: 2,
-    fm_switch_every_n: 3,
-    screen_change_every_n: 3,
-    screen_change_cooldown_sec: 45,
-    ring_spam_taps: 3,
-    ring_spam_window_sec: 25,
-    ptt_spam_taps: 5,
-    ptt_spam_window_sec: 15,
-    smart_action_every_n: 4,
-    interstitial_cooldown_sec: 45
+    direct_link_url: '',
+    secondary_link_url: '',
+    zone_id: '',
+    required_watch_sec: 12,
+    auto_watch_sec: 8,
+    unlock_duration_min: 60,
+    bypass_when_app_free: false,
+    rotate_links: true,
+    smart_auto_enabled: true,
+    smart_cooldown_sec: 90,
+    screen_change_ad_every_n: 4,
+    fm_switch_ad_every_n: 3,
+    smart_action_ad_every_n: 5,
+    gate_private_room: true,
+    gate_fm_radio: true,
+    gate_callsign_edit: true,
+    gate_area_change: false,
+    gate_audio_pro: true
   };
-  if (!raw || typeof raw !== 'object') return { ...def };
-  const clamp = (val, min, max, fallback) => {
+  if (!raw || typeof raw !== 'object') return { ...base };
+  const clamp = (val, min, max, defVal) => {
     const n = Number(val);
-    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : defVal;
   };
-  const asBool = (val, fallback) => (typeof val === 'boolean' ? val : fallback);
-  const cleanedId = String(raw.app_id ?? def.app_id).trim().replace(/[^0-9A-Za-z_-]/g, '').slice(0, 32);
-  const rawAppId = !cleanedId || cleanedId === '200000000' ? def.app_id : cleanedId;
+  const asBool = (val, defVal) => (typeof val === 'boolean' ? val : defVal);
+  const cleanZone = String(raw.zone_id ?? base.zone_id ?? '')
+    .trim()
+    .replace(/[^0-9A-Za-z_-]/g, '')
+    .slice(0, 32);
   return {
-    enabled: asBool(raw.enabled, def.enabled),
-    app_id: rawAppId,
-    test_mode: asBool(raw.test_mode, def.test_mode),
-    skip_for_staff: asBool(raw.skip_for_staff, def.skip_for_staff),
-    banner_enabled: asBool(raw.banner_enabled, def.banner_enabled),
-    private_room_ad: asBool(raw.private_room_ad, def.private_room_ad),
-    global_room_ad: asBool(raw.global_room_ad, def.global_room_ad),
-    callsign_reward_step: clamp(raw.callsign_reward_step, 1, 10, def.callsign_reward_step),
-    fm_switch_every_n: clamp(raw.fm_switch_every_n, 0, 30, def.fm_switch_every_n),
-    screen_change_every_n: clamp(raw.screen_change_every_n, 0, 30, def.screen_change_every_n),
-    screen_change_cooldown_sec: clamp(raw.screen_change_cooldown_sec, 5, 600, def.screen_change_cooldown_sec),
-    ring_spam_taps: clamp(raw.ring_spam_taps, 0, 20, def.ring_spam_taps),
-    ring_spam_window_sec: clamp(raw.ring_spam_window_sec, 5, 180, def.ring_spam_window_sec),
-    ptt_spam_taps: clamp(raw.ptt_spam_taps, 0, 30, def.ptt_spam_taps),
-    ptt_spam_window_sec: clamp(raw.ptt_spam_window_sec, 5, 180, def.ptt_spam_window_sec),
-    smart_action_every_n: clamp(raw.smart_action_every_n, 0, 30, def.smart_action_every_n),
-    interstitial_cooldown_sec: clamp(raw.interstitial_cooldown_sec, 5, 600, def.interstitial_cooldown_sec)
+    enabled: asBool(raw.enabled, Boolean(base.enabled)),
+    direct_link_url: raw.direct_link_url !== undefined ? sanitizeHttpAdUrl(raw.direct_link_url) : sanitizeHttpAdUrl(base.direct_link_url),
+    secondary_link_url: raw.secondary_link_url !== undefined ? sanitizeHttpAdUrl(raw.secondary_link_url) : sanitizeHttpAdUrl(base.secondary_link_url),
+    zone_id: cleanZone,
+    required_watch_sec: clamp(raw.required_watch_sec, 5, 60, Number(base.required_watch_sec) || 12),
+    auto_watch_sec: clamp(raw.auto_watch_sec, 5, 30, Number(base.auto_watch_sec) || 8),
+    unlock_duration_min: clamp(raw.unlock_duration_min, 5, 1440, Number(base.unlock_duration_min) || 60),
+    bypass_when_app_free: asBool(raw.bypass_when_app_free, Boolean(base.bypass_when_app_free)),
+    rotate_links: asBool(raw.rotate_links, base.rotate_links !== false),
+    smart_auto_enabled: asBool(raw.smart_auto_enabled, base.smart_auto_enabled !== false),
+    smart_cooldown_sec: clamp(raw.smart_cooldown_sec, 20, 600, Number(base.smart_cooldown_sec) || 90),
+    screen_change_ad_every_n: clamp(raw.screen_change_ad_every_n, 0, 30, Number(base.screen_change_ad_every_n ?? 4)),
+    fm_switch_ad_every_n: clamp(raw.fm_switch_ad_every_n, 0, 30, Number(base.fm_switch_ad_every_n ?? 3)),
+    smart_action_ad_every_n: clamp(raw.smart_action_ad_every_n, 0, 30, Number(base.smart_action_ad_every_n ?? 5)),
+    gate_private_room: asBool(raw.gate_private_room, base.gate_private_room !== false),
+    gate_fm_radio: asBool(raw.gate_fm_radio, base.gate_fm_radio !== false),
+    gate_callsign_edit: asBool(raw.gate_callsign_edit, base.gate_callsign_edit !== false),
+    gate_area_change: asBool(raw.gate_area_change, Boolean(base.gate_area_change)),
+    gate_audio_pro: asBool(raw.gate_audio_pro, base.gate_audio_pro !== false)
   };
 }
 
@@ -1343,13 +1360,15 @@ async function syncServersListToDb(urls) {
 
 async function saveConfigAndBroadcast(newConfig) {
   const merged = { ...memoryConfig, ...newConfig };
-  if (newConfig && newConfig.startio_ads && typeof newConfig.startio_ads === 'object') {
-    merged.startio_ads = sanitizeStartIoAdsConfig({
-      ...(memoryConfig.startio_ads || {}),
-      ...newConfig.startio_ads
-    });
+  if (typeof newConfig?.app_free_mode === 'boolean') {
+    merged.app_free_mode = newConfig.app_free_mode;
   } else {
-    merged.startio_ads = sanitizeStartIoAdsConfig(merged.startio_ads);
+    merged.app_free_mode = Boolean(merged.app_free_mode);
+  }
+  if (newConfig && newConfig.monetag_ads && typeof newConfig.monetag_ads === 'object') {
+    merged.monetag_ads = sanitizeMonetagAdsConfig(newConfig.monetag_ads, memoryConfig.monetag_ads);
+  } else {
+    merged.monetag_ads = sanitizeMonetagAdsConfig(merged.monetag_ads, memoryConfig.monetag_ads);
   }
   if (newConfig && newConfig.subscription_policy && typeof newConfig.subscription_policy === 'object') {
     merged.subscription_policy = sanitizeSubscriptionPolicy(newConfig.subscription_policy, memoryConfig.subscription_policy);
@@ -1529,6 +1548,315 @@ app.get('/health', async (_req, res) => {
   });
 });
 
+// PingCall Isolated Relay State & HTTP Health/Policy Endpoints
+const pingCallSockets = new Map(); // ws -> { uid, pingTag, displayName, roomId, callId, held, isAlive }
+const pingCallRooms = new Map(); // roomId -> Set<ws>
+const pingCallPolicy = {
+  killSwitchActive: false,
+  killSwitchMessage: '',
+  maintenanceActive: false,
+  updatedAtMs: 0,
+  updatedByEmail: ''
+};
+const PINGCALL_MAX_ROOM_PEERS = 8;
+
+function broadcastPingCallRoomPeers(roomId) {
+  if (!roomId) return;
+  const set = pingCallRooms.get(roomId);
+  if (!set || set.size === 0) return;
+  const peers = [];
+  for (const peerWs of set) {
+    const pm = pingCallSockets.get(peerWs);
+    if (pm && peerWs.readyState === 1) {
+      peers.push({
+        uid: pm.uid || '',
+        pingTag: pm.pingTag || '',
+        displayName: pm.displayName || '',
+        held: Boolean(pm.held)
+      });
+    }
+  }
+  const encoded = JSON.stringify({
+    type: 'pingcall_room_peers',
+    roomId,
+    peerCount: peers.length,
+    peers
+  });
+  for (const peerWs of set) {
+    if (peerWs.readyState === 1) {
+      try { peerWs.send(encoded); } catch (_) {}
+    }
+  }
+}
+
+function leavePingCallRoom(ws, meta) {
+  if (!meta || !meta.roomId) return;
+  const prevRoom = meta.roomId;
+  const set = pingCallRooms.get(prevRoom);
+  if (set) {
+    set.delete(ws);
+    if (set.size === 0) {
+      pingCallRooms.delete(prevRoom);
+    } else {
+      broadcastPingCallRoomPeers(prevRoom);
+    }
+  }
+  meta.roomId = '';
+  meta.held = false;
+}
+
+function joinPingCallRoom(ws, meta, roomId) {
+  const cleanRoom = String(roomId || '').trim().slice(0, 128);
+  if (meta.roomId && meta.roomId !== cleanRoom) {
+    leavePingCallRoom(ws, meta);
+  }
+  if (!cleanRoom) return true;
+  let set = pingCallRooms.get(cleanRoom);
+  if (set && !set.has(ws) && set.size >= PINGCALL_MAX_ROOM_PEERS) {
+    if (ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({ type: 'pingcall_room_full', roomId: cleanRoom, maxPeers: PINGCALL_MAX_ROOM_PEERS }));
+      } catch (_) {}
+    }
+    return false;
+  }
+  meta.roomId = cleanRoom;
+  if (!set) {
+    set = new Set();
+    pingCallRooms.set(cleanRoom, set);
+  }
+  set.add(ws);
+  broadcastPingCallRoomPeers(cleanRoom);
+  return true;
+}
+
+function sendPingCallJsonToUid(targetUid, payloadObj) {
+  if (!targetUid) return 0;
+  const text = JSON.stringify(payloadObj);
+  let delivered = 0;
+  for (const [peer, peerMeta] of pingCallSockets.entries()) {
+    if (peer.readyState === 1 && peerMeta.uid === targetUid) {
+      try {
+        peer.send(text);
+        delivered++;
+      } catch (_) {}
+    }
+  }
+  return delivered;
+}
+
+function broadcastPingCallPolicyToAll() {
+  const text = JSON.stringify({
+    type: 'pingcall_policy_sync',
+    ...pingCallPolicy
+  });
+  for (const [peer] of pingCallSockets.entries()) {
+    if (peer.readyState === 1) {
+      try { peer.send(text); } catch (_) {}
+    }
+  }
+}
+
+function handlePingCallSocket(ws, _req, parsed) {
+  const queryUid = String(parsed.query.uid || '').trim().slice(0, 128);
+  const queryRoom = String(parsed.query.room || '').trim().slice(0, 128);
+  const meta = {
+    uid: queryUid,
+    pingTag: String(parsed.query.tag || '').trim().slice(0, 32),
+    displayName: String(parsed.query.name || '').trim().slice(0, 60),
+    roomId: '',
+    callId: String(parsed.query.callId || '').trim().slice(0, 128),
+    held: false,
+    isAlive: true
+  };
+  pingCallSockets.set(ws, meta);
+  if (queryRoom) {
+    joinPingCallRoom(ws, meta, queryRoom);
+  }
+  ws.on('pong', () => {
+    const m = pingCallSockets.get(ws);
+    if (m) m.isAlive = true;
+  });
+
+  if (ws.readyState === 1) {
+    try {
+      ws.send(JSON.stringify({
+        type: 'pingcall_welcome',
+        roomId: meta.roomId,
+        killSwitchActive: pingCallPolicy.killSwitchActive,
+        killSwitchMessage: pingCallPolicy.killSwitchMessage,
+        maintenanceActive: pingCallPolicy.maintenanceActive
+      }));
+    } catch (_) {}
+  }
+
+  ws.on('message', (data, isBinary) => {
+    const cur = pingCallSockets.get(ws);
+    if (!cur) return;
+    cur.isAlive = true;
+
+    if (!isBinary) {
+      try {
+        const msg = JSON.parse(data.toString('utf8'));
+        const type = String(msg.type || '');
+        if (type === 'pingcall_auth') {
+          if (msg.uid) cur.uid = String(msg.uid).trim().slice(0, 128);
+          if (msg.pingTag) cur.pingTag = String(msg.pingTag).trim().slice(0, 32);
+          if (msg.displayName) cur.displayName = String(msg.displayName).trim().slice(0, 60);
+          if (msg.callId !== undefined) cur.callId = String(msg.callId || '').trim().slice(0, 128);
+          if (msg.roomId) joinPingCallRoom(ws, cur, msg.roomId);
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify({
+              type: 'pingcall_auth_ok',
+              uid: cur.uid,
+              roomId: cur.roomId,
+              killSwitchActive: pingCallPolicy.killSwitchActive,
+              killSwitchMessage: pingCallPolicy.killSwitchMessage
+            }));
+          }
+        } else if (type === 'pingcall_join_room') {
+          if (msg.callId !== undefined) cur.callId = String(msg.callId || '').trim().slice(0, 128);
+          joinPingCallRoom(ws, cur, msg.roomId);
+        } else if (type === 'pingcall_leave_room') {
+          leavePingCallRoom(ws, cur);
+          cur.callId = '';
+        } else if (type === 'pingcall_hold' || type === 'pingcall_resume') {
+          cur.held = type === 'pingcall_hold';
+          if (cur.roomId) {
+            broadcastPingCallRoomPeers(cur.roomId);
+            const roomSet = pingCallRooms.get(cur.roomId);
+            if (roomSet) {
+              const encoded = JSON.stringify({
+                ...msg,
+                fromUid: cur.uid || String(msg.fromUid || ''),
+                fromName: cur.displayName || String(msg.fromName || ''),
+                serverTsMs: Date.now()
+              });
+              for (const peer of roomSet) {
+                if (peer !== ws && peer.readyState === 1) {
+                  try { peer.send(encoded); } catch (_) {}
+                }
+              }
+            }
+          }
+        } else if (
+          type === 'pingcall_call_invite' ||
+          type === 'pingcall_ringing' ||
+          type === 'pingcall_answer' ||
+          type === 'pingcall_decline' ||
+          type === 'pingcall_cancel' ||
+          type === 'pingcall_hangup' ||
+          type === 'pingcall_busy' ||
+          type === 'pingcall_chat' ||
+          type === 'pingcall_mute_state' ||
+          type === 'pingcall_game' ||
+          type === 'pingcall_translate' ||
+          type === 'pingcall_room_burn'
+        ) {
+          if (pingCallPolicy.killSwitchActive && type === 'pingcall_call_invite') {
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({
+                type: 'pingcall_policy_blocked',
+                killSwitchActive: true,
+                killSwitchMessage: pingCallPolicy.killSwitchMessage || 'Service locked by administrator'
+              }));
+            }
+            return;
+          }
+          const targetUid = String(msg.targetUid || '').trim().slice(0, 128);
+          const forwardPayload = {
+            ...msg,
+            fromUid: cur.uid || String(msg.fromUid || ''),
+            fromTag: cur.pingTag || String(msg.fromTag || ''),
+            fromName: cur.displayName || String(msg.fromName || ''),
+            serverTsMs: Date.now()
+          };
+          if (targetUid) {
+            sendPingCallJsonToUid(targetUid, forwardPayload);
+          } else if (cur.roomId) {
+            const roomSet = pingCallRooms.get(cur.roomId);
+            if (roomSet) {
+              const encoded = JSON.stringify(forwardPayload);
+              for (const peer of roomSet) {
+                if (peer !== ws && peer.readyState === 1) {
+                  try { peer.send(encoded); } catch (_) {}
+                }
+              }
+            }
+          }
+        } else if (type === 'pingcall_ping') {
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'pingcall_pong', tsMs: msg.tsMs || Date.now() }));
+          }
+        }
+      } catch (_) {}
+      return;
+    }
+
+    if (pingCallPolicy.killSwitchActive || !cur.roomId || cur.held) {
+      return;
+    }
+    const roomSet = pingCallRooms.get(cur.roomId);
+    if (!roomSet) return;
+    for (const peer of roomSet) {
+      if (peer === ws || peer.readyState !== 1) continue;
+      const peerMeta = pingCallSockets.get(peer);
+      if (peerMeta && peerMeta.held) continue;
+      if (peer.bufferedAmount > 65536) continue;
+      try {
+        peer.send(data, { binary: true });
+      } catch (_) {}
+    }
+  });
+
+  ws.on('close', () => {
+    const m = pingCallSockets.get(ws);
+    if (m) leavePingCallRoom(ws, m);
+    pingCallSockets.delete(ws);
+  });
+}
+
+app.get('/pingcall/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    service: 'PingCall Voice Relay',
+    server_version: SERVER_VERSION,
+    online_users: pingCallSockets.size,
+    active_rooms: pingCallRooms.size,
+    kill_switch_active: pingCallPolicy.killSwitchActive,
+    maintenance_active: pingCallPolicy.maintenanceActive,
+    uptime_sec: Math.round(process.uptime())
+  });
+});
+
+app.get('/pingcall/policy', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    ...pingCallPolicy
+  });
+});
+
+app.post('/pingcall/policy', requireAdminOnlyAuth, (req, res) => {
+  const body = req.body || {};
+  if (typeof body.killSwitchActive === 'boolean') {
+    pingCallPolicy.killSwitchActive = body.killSwitchActive;
+  }
+  if (typeof body.killSwitchMessage === 'string') {
+    pingCallPolicy.killSwitchMessage = body.killSwitchMessage.slice(0, 300);
+  }
+  if (typeof body.maintenanceActive === 'boolean') {
+    pingCallPolicy.maintenanceActive = body.maintenanceActive;
+  }
+  if (typeof body.updatedByEmail === 'string') {
+    pingCallPolicy.updatedByEmail = body.updatedByEmail.slice(0, 180);
+  }
+  pingCallPolicy.updatedAtMs = Date.now();
+  broadcastPingCallPolicyToAll();
+  res.json({ ok: true, ...pingCallPolicy });
+});
+
 app.get('/app-config.json', async (_req, res) => {
   try {
     const cfg = await getMergedAppConfig();
@@ -1548,7 +1876,7 @@ app.get('/app-ads.txt', (_req, res) => {
       return res.send(fs.readFileSync(adsTxtPath, 'utf8'));
     }
   } catch (_) {}
-  return res.send('start.io, 124387416, DIRECT\n');
+  return res.send('# RadioLink app-ads.txt\n');
 });
 
 app.post('/api/presence', async (req, res) => {
@@ -1568,8 +1896,10 @@ app.post('/api/presence', async (req, res) => {
       callsign: info.callsign,
       is_banned: Boolean(info.isBanned),
       ban_reason: info.banReason || '',
+      app_free_mode: Boolean(memoryConfig.app_free_mode),
       subscription: info.subscription || null,
       subscription_policy: policy,
+      monetag_ads: sanitizeMonetagAdsConfig(memoryConfig.monetag_ads),
       neon_db: Boolean(pool),
       db_ok: Boolean(pool)
     });
@@ -2450,7 +2780,10 @@ app.get('/admin/dashboard-stats', requireAnyStaffAuth, async (_req, res) => {
       total_payments_amount: totalPaymentsAmount,
       unclaimed_payments: unclaimedPayments,
       unused_vouchers: unusedVouchers,
+      app_free_mode: Boolean(cfg.app_free_mode),
       subscription_enabled: Boolean(cfg.subscription_policy?.enabled),
+      monetag_enabled: Boolean(cfg.monetag_ads?.enabled),
+      monetag_ads: sanitizeMonetagAdsConfig(cfg.monetag_ads),
       total_servers: totalServers,
       system_shutdown: Boolean(cfg.system_shutdown),
       public_floor_mode: floorPolicy.mode,
@@ -3633,6 +3966,7 @@ function cacheSubscriptionInfo(hwId, info) {
 }
 
 function isSubscriptionExpiredFast(hwId) {
+  if (memoryConfig.app_free_mode) return false;
   if (!memoryConfig.subscription_policy?.enabled) return false;
   const hw = String(hwId || '').trim();
   if (!hw) return false;
@@ -4288,15 +4622,55 @@ app.post('/admin/payment-settings', requireAdminOnlyAuth, async (req, res) => {
   try {
     const cfg = await getMergedAppConfig();
     const updatedPolicy = sanitizeSubscriptionPolicy(req.body, cfg.subscription_policy);
-    await saveConfigAndBroadcast({ subscription_policy: updatedPolicy });
+    const patch = { subscription_policy: updatedPolicy };
+    if (typeof req.body?.app_free_mode === 'boolean') {
+      patch.app_free_mode = req.body.app_free_mode;
+    } else if (typeof req.body?.enabled === 'boolean') {
+      patch.app_free_mode = !req.body.enabled;
+    }
+    await saveConfigAndBroadcast(patch);
     await recordActivityLog({
       hardwareId: req.adminSession?.hardware_id || 'admin',
       callsign: req.adminSession?.label || 'Admin',
       role: req.adminSession?.role || 'admin',
       eventType: 'PAYMENT_POLICY_UPDATE',
-      details: `PaidMode=${updatedPolicy.enabled ? 'ON' : 'OFF'}, Trial=${updatedPolicy.trial_hours}h, bKash=${updatedPolicy.payment_numbers?.bkash || ''}`
+      details: `PaidMode=${updatedPolicy.enabled ? 'ON' : 'OFF'}, FreeMode=${Boolean(patch.app_free_mode) ? 'ON' : 'OFF'}, Trial=${updatedPolicy.trial_hours}h`
     });
-    res.json({ ok: true, subscription_policy: updatedPolicy });
+    res.json({ ok: true, app_free_mode: Boolean(memoryConfig.app_free_mode), subscription_policy: updatedPolicy });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/admin/app-free-mode', requireAdminOnlyAuth, async (req, res) => {
+  try {
+    const cfg = await getMergedAppConfig();
+    const freeMode = Boolean(req.body?.app_free_mode);
+    const updatedPolicy = sanitizeSubscriptionPolicy(
+      { ...cfg.subscription_policy, enabled: !freeMode },
+      cfg.subscription_policy
+    );
+    const patch = {
+      app_free_mode: freeMode,
+      subscription_policy: updatedPolicy
+    };
+    if (req.body?.monetag_ads && typeof req.body.monetag_ads === 'object') {
+      patch.monetag_ads = sanitizeMonetagAdsConfig(req.body.monetag_ads, cfg.monetag_ads);
+    }
+    await saveConfigAndBroadcast(patch);
+    await recordActivityLog({
+      hardwareId: req.adminSession?.hardware_id || 'admin',
+      callsign: req.adminSession?.label || 'Admin',
+      role: req.adminSession?.role || 'admin',
+      eventType: 'MASTER_FREE_MODE_UPDATE',
+      details: `AppFreeMode=${freeMode ? '100%_FREE' : 'PAID_ADS_ACTIVE'} by ${req.adminSession?.label || 'Admin'}`
+    });
+    res.json({
+      ok: true,
+      app_free_mode: freeMode,
+      subscription_policy: updatedPolicy,
+      monetag_ads: sanitizeMonetagAdsConfig(memoryConfig.monetag_ads)
+    });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -4343,7 +4717,7 @@ function notifyUserRoleChange(hwId, role, customCallsign = '') {
 function getChannelLiveRoster(channelId, roomCode = '') {
   const cleanRoom = normalizeRoomCode(roomCode);
   const byKey = new Map();
-  let anonSeq = 0;
+  const nowMs = Date.now();
   for (const [client, meta] of clients.entries()) {
     if (!meta.isAdmin && !meta.isStealthMonitor && client.readyState === 1) {
       const sameScope = cleanRoom
@@ -4351,27 +4725,39 @@ function getChannelLiveRoster(channelId, roomCode = '') {
         : (!meta.roomCode && meta.channel === channelId);
       if (!sameScope) continue;
       const hw = meta.hardwareId ? String(meta.hardwareId).trim() : '';
-      if (hw && cachedBannedHardwareIds.has(hw)) continue;
-      const dedupeKey = hw ? `hw:${hw}` : `sock:${++anonSeq}`;
-      byKey.set(dedupeKey, {
-        hardware_id: hw,
-        callsign: meta.callsign || '',
-        role: meta.role || 'user',
-        district: meta.district || ''
-      });
+      // Exclude unauthenticated/pre-presence handshake sockets and stale dead connections
+      if (!hw) continue;
+      if (cachedBannedHardwareIds.has(hw)) continue;
+      if (meta.lastSeenAtMs && (nowMs - meta.lastSeenAtMs > 28000)) continue;
+      const dedupeKey = `hw:${hw}`;
+      const existing = byKey.get(dedupeKey);
+      if (!existing || (meta.lastSeenAtMs || 0) >= (existing.lastSeenAtMs || 0)) {
+        byKey.set(dedupeKey, {
+          hardware_id: hw,
+          callsign: meta.callsign || '',
+          role: meta.role || 'user',
+          district: meta.district || '',
+          lastSeenAtMs: meta.lastSeenAtMs || nowMs
+        });
+      }
     }
   }
   const peers = [];
   for (const item of byKey.values()) {
-    if (item.hardware_id) peers.push(item);
+    peers.push({
+      hardware_id: item.hardware_id,
+      callsign: item.callsign,
+      role: item.role,
+      district: item.district
+    });
   }
-  return { count: Math.max(byKey.size, 1), peers };
+  return { count: Math.max(peers.length, 1), peers };
 }
 
 const channelPeerBroadcastTimers = new Map();
 const lastEmittedScopePeerCount = new Map();
 
-function flushChannelPeerCount(scopeKey, channelId, roomCode = '') {
+function flushChannelPeerCount(scopeKey, channelId, roomCode = '', forceRoster = false) {
   channelPeerBroadcastTimers.delete(scopeKey);
   const cleanRoom = normalizeRoomCode(roomCode);
   const roster = getChannelLiveRoster(channelId, cleanRoom);
@@ -4394,11 +4780,11 @@ function flushChannelPeerCount(scopeKey, channelId, roomCode = '') {
       : (!meta.roomCode && meta.channel === channelId);
     if (sameScope && client.readyState === 1) {
       try {
-        if (meta.lastPeersMsg !== msg) {
+        if (forceRoster || meta.lastPeersMsg !== msg) {
           meta.lastPeersMsg = msg;
           client.send(msg);
         }
-        if (meta.lastRosterMsg !== rosterMsg) {
+        if (forceRoster || meta.lastRosterMsg !== rosterMsg) {
           meta.lastRosterMsg = rosterMsg;
           client.send(rosterMsg);
         }
@@ -4412,10 +4798,10 @@ function broadcastChannelPeerCount(channelId, roomCode = '') {
   const scopeKey = `${channelId}:${cleanRoom}`;
   const currentRoster = getChannelLiveRoster(channelId, cleanRoom);
   const prevCount = lastEmittedScopePeerCount.get(scopeKey) || 1;
-  const delayMs = currentRoster.count >= prevCount ? 300 : 2200;
+  const delayMs = currentRoster.count >= prevCount ? 180 : 800;
   const existing = channelPeerBroadcastTimers.get(scopeKey);
   if (existing) {
-    if (currentRoster.count >= prevCount && existing.delayMs > 400) {
+    if (currentRoster.count >= prevCount && existing.delayMs > 250) {
       clearTimeout(existing.timer);
       channelPeerBroadcastTimers.delete(scopeKey);
     } else {
@@ -4825,7 +5211,37 @@ function stripBinaryRedundancy(buf, info) {
 }
 
 const wsDeadSocketReaper = setInterval(() => {
+  const nowMs = Date.now();
+  const dirtyScopes = new Map();
+  const activeScopes = new Map();
   for (const [client, meta] of clients.entries()) {
+    if (meta.isAlive === false || (meta.lastSeenAtMs && nowMs - meta.lastSeenAtMs > 28000)) {
+      if (!meta.isAdmin && !meta.isStealthMonitor && meta.hardwareId) {
+        const scKey = `${meta.channel}:${meta.roomCode || ''}`;
+        dirtyScopes.set(scKey, [meta.channel, meta.roomCode || '']);
+      }
+      try { client.terminate(); } catch (_) {}
+      continue;
+    }
+    meta.isAlive = false;
+    try {
+      if (client.readyState === 1) client.ping();
+    } catch (_) {}
+    if (!meta.isAdmin && !meta.isStealthMonitor && meta.hardwareId && client.readyState === 1) {
+      const scKey = `${meta.channel}:${meta.roomCode || ''}`;
+      activeScopes.set(scKey, [meta.channel, meta.roomCode || '']);
+    }
+  }
+  for (const [ch, room] of dirtyScopes.values()) {
+    broadcastChannelPeerCount(ch, room);
+  }
+  // Keep silent listeners synchronized across all clients via periodic authoritative roster push
+  for (const [scKey, [ch, room]] of activeScopes.entries()) {
+    if (!dirtyScopes.has(scKey)) {
+      flushChannelPeerCount(scKey, ch, room, true);
+    }
+  }
+  for (const [client, meta] of pingCallSockets.entries()) {
     if (meta.isAlive === false) {
       try { client.terminate(); } catch (_) {}
       continue;
@@ -4835,11 +5251,15 @@ const wsDeadSocketReaper = setInterval(() => {
       if (client.readyState === 1) client.ping();
     } catch (_) {}
   }
-}, 25000);
+}, 10000);
 if (typeof wsDeadSocketReaper.unref === 'function') wsDeadSocketReaper.unref();
 
 wss.on('connection', async (ws, req) => {
   const parsed = url.parse(req.url || '/', true);
+  if (parsed.pathname === '/pingcall' || parsed.pathname === '/pingcall/') {
+    handlePingCallSocket(ws, req, parsed);
+    return;
+  }
   const initialCh = Number(parsed.query.ch || 1) || 1;
   const isAdmin = parsed.query.admin === '1';
   const providedPin = String(req.headers['x-admin-pin'] || parsed.query.pin || '').trim();
@@ -4860,6 +5280,7 @@ wss.on('connection', async (ws, req) => {
     role: 'user',
     district: '',
     isAlive: true,
+    lastSeenAtMs: Date.now(),
     radioListeningKey: '',
     presenceLogged: false,
     lastPrivatePttLogMs: 0,
@@ -4870,11 +5291,11 @@ wss.on('connection', async (ws, req) => {
   clients.set(ws, clientMeta);
   ws.on('pong', () => {
     const m = clients.get(ws);
-    if (m) m.isAlive = true;
+    if (m) {
+      m.isAlive = true;
+      m.lastSeenAtMs = Date.now();
+    }
   });
-  if (!isAdmin && !isStealthMonitor) {
-    broadcastChannelPeerCount(initialCh, '');
-  }
 
   try {
     const roles = await getActiveRoleOverridesMap();
@@ -4897,10 +5318,31 @@ wss.on('connection', async (ws, req) => {
     const meta = clients.get(ws);
     if (!meta) return;
     meta.isAlive = true;
+    meta.lastSeenAtMs = Date.now();
 
     if (!isBinary) {
       try {
         const msg = JSON.parse(data.toString('utf8'));
+        if (msg.type === 'presence_heartbeat') {
+          if (meta.hardwareId && !meta.isStealthMonitor && !meta.isAdmin) {
+            const roster = getChannelLiveRoster(meta.channel, meta.roomCode);
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({
+                type: 'peers',
+                channel: meta.channel,
+                room_code: normalizeRoomCode(meta.roomCode),
+                count: roster.count
+              }));
+              ws.send(JSON.stringify({
+                type: 'channel_roster',
+                channel: meta.channel,
+                room_code: normalizeRoomCode(meta.roomCode),
+                peers: roster.peers
+              }));
+            }
+          }
+          return;
+        }
         if (msg.type === 'switch') {
           if (meta.hardwareId && !meta.isStealthMonitor) {
             const banCheck = await getBanInfoForHardwareId(meta.hardwareId);
@@ -4979,8 +5421,25 @@ wss.on('connection', async (ws, req) => {
           const nextCh = nextRoom
             ? ((rawPresCh >= 1 && rawPresCh <= 16) ? rawPresCh : roomChannelId(nextRoom))
             : (rawPresCh >= 1 ? rawPresCh : (meta.channel || 1));
-          meta.hardwareId = msg.hardware_id ? String(msg.hardware_id) : meta.hardwareId;
+          const regHw = msg.hardware_id ? String(msg.hardware_id).trim() : (meta.hardwareId || '');
+          meta.hardwareId = regHw || null;
           meta.district = msg.district ? String(msg.district) : meta.district;
+          // Evict any stale duplicate non-admin socket from the same hardware_id on reconnect
+          if (regHw && !meta.isAdmin) {
+            for (const [otherClient, otherMeta] of clients.entries()) {
+              if (otherClient !== ws && !otherMeta.isAdmin && !otherMeta.isStealthMonitor && otherMeta.hardwareId === regHw) {
+                const oldCh = otherMeta.channel;
+                const oldRm = otherMeta.roomCode;
+                clients.delete(otherClient);
+                try { otherClient.close(1000, 'Replaced by new session'); } catch (_) {
+                  try { otherClient.terminate(); } catch (_) {}
+                }
+                if (oldCh !== nextCh || oldRm !== nextRoom) {
+                  broadcastChannelPeerCount(oldCh, oldRm);
+                }
+              }
+            }
+          }
           if (meta.hardwareId && (prevCh !== nextCh || prevRoom !== nextRoom)) {
             releasePublicFloorIfHeldBy(prevCh, meta.hardwareId, 'presence_move');
           }
@@ -5053,7 +5512,9 @@ wss.on('connection', async (ws, req) => {
               role: info.role,
               callsign: info.callsign,
               subscription: info.subscription || null,
+              app_free_mode: Boolean(memoryConfig.app_free_mode),
               subscription_policy: sanitizeSubscriptionPolicy(memoryConfig.subscription_policy),
+              monetag_ads: sanitizeMonetagAdsConfig(memoryConfig.monetag_ads),
               db_ok: Boolean(pool)
             }));
             await sendChannelRolesToSocket(ws, meta, roles, true);
@@ -5099,7 +5560,7 @@ wss.on('connection', async (ws, req) => {
               return;
             }
             const isStaffMeta = meta.role === 'admin' || meta.role === 'moderator';
-            if (memoryConfig.subscription_policy?.enabled && !isStaffMeta) {
+            if (!memoryConfig.app_free_mode && memoryConfig.subscription_policy?.enabled && !isStaffMeta) {
               const subCheck = await getUserSubscriptionInfo(meta.hardwareId);
               if (!subCheck.is_valid) {
                 if (ws.readyState === 1) {
@@ -5302,7 +5763,7 @@ wss.on('connection', async (ws, req) => {
 
     if (pktType === 0x03 || pktType === 0x04 || pktType === 0x11 || pktType === 0x12) {
       const isStaffMeta = meta.role === 'admin' || meta.role === 'moderator';
-      if (memoryConfig.subscription_policy?.enabled && !isStaffMeta && meta.hardwareId && isSubscriptionExpiredFast(meta.hardwareId)) {
+      if (!memoryConfig.app_free_mode && memoryConfig.subscription_policy?.enabled && !isStaffMeta && meta.hardwareId && isSubscriptionExpiredFast(meta.hardwareId)) {
         return;
       }
       if (meta.roomCode) {
@@ -5425,5 +5886,8 @@ module.exports = {
   memoryPayments,
   memoryVouchers,
   memoryRoles,
-  clients
+  clients,
+  pingCallSockets,
+  pingCallRooms,
+  pingCallPolicy
 };
